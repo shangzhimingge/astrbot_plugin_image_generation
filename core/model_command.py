@@ -10,27 +10,32 @@ from astrbot.core.star.register.star_handler import (
     star_handlers_registry,
 )
 
-from .commands.parser import defaults
+from .commands.parser import ParsedCommand, defaults
+
+
+class ShortcutError(ValueError):
+    """Configuration error displayed in the shortcut editor."""
+
 
 TARGETS = {"生图", "生图任务", "生图取消", "生图模型", "预设"}
 
 
 def compile_shortcuts(rows, index, *, check_host=False):
     if not isinstance(rows, list):
-        raise ValueError("快捷指令应为列表")
+        raise ShortcutError("快捷指令应为列表")
     taken = TARGETS | (occupied_commands() if check_host else set())
     result = {}
     for item in rows:
         if not isinstance(item, dict) or item.get("target") not in TARGETS:
-            raise ValueError("快捷指令目标无效")
+            raise ShortcutError("快捷指令目标无效")
         aliases = item.get("aliases")
         if not isinstance(aliases, list) or not aliases:
-            raise ValueError("请填写快捷指令名称")
+            raise ShortcutError("请填写快捷指令名称")
         enabled = item.get("enabled", True)
         if not isinstance(enabled, bool) or not isinstance(
             item.get("description", ""), str
         ):
-            raise ValueError("快捷指令开关或说明无效")
+            raise ShortcutError("快捷指令开关或说明无效")
         target = item["target"]
         args = item.get("args", "")
         if (
@@ -38,18 +43,95 @@ def compile_shortcuts(rows, index, *, check_host=False):
             or (target == "生图" and args)
             or (target != "生图" and item.get("parameters"))
         ):
-            raise ValueError("快捷指令参数与目标不符")
+            raise ShortcutError("快捷指令参数与目标不符")
         params = defaults(item.get("parameters", {}), index)
         for alias in aliases:
             if not isinstance(alias, str) or not re.fullmatch(r"[\w.-]{1,64}", alias):
-                raise ValueError("快捷指令名称不能含空格、前缀或冒号")
+                raise ShortcutError("快捷指令名称不能含空格、前缀或冒号")
             key = alias.casefold()
             if key in taken:
-                raise ValueError(f"快捷指令重复或已被占用：{alias}")
+                raise ShortcutError(f"快捷指令重复或已被占用：{alias}")
             taken.add(key)
             if enabled:
                 result[key] = (target, params, args.strip())
     return result
+
+
+def _auto_targets(settings, catalog, presets, personas):
+    flags = settings.get("auto_shortcuts", {})
+    templates = settings.get("prompt_templates", {})
+    for kind, key, entries, label in (
+        ("presets", "preset_templates", presets, "预设"),
+        ("personas", "personas", personas, "人设"),
+    ):
+        if flags.get(kind) is not True:
+            continue
+        for row in templates.get(key, []):
+            name = str(row.get("name") or "").strip()
+            if name in entries:
+                yield label, name, row, ParsedCommand(**{kind: (name,)})
+    if flags.get("models") is not True:
+        return
+    models = {key.casefold(): row for key, row in settings.get("models", {}).items()}
+    seen = set()
+    for profile in catalog.values():
+        name = profile["logical_id"]
+        key = name.casefold()
+        if key in seen or not profile["enabled"] or profile.get("_unavailable"):
+            continue
+        seen.add(key)
+        row = models.get(key, {})
+        yield "模型", name, row, ParsedCommand(model=name)
+
+
+def add_auto_shortcuts(commands, settings, catalog, presets, personas):
+    """Build runtime shortcuts only. Never choose a winner by list order."""
+    flags = settings.get("auto_shortcuts", {})
+    if not isinstance(flags, dict) or any(
+        not isinstance(value, bool) for value in flags.values()
+    ):
+        raise ShortcutError("自动快捷指令开关格式无效")
+    if not any(flags.values()):
+        return []
+    reserved = TARGETS | {"auto", "自动"}
+    manual = {
+        alias.casefold()
+        for row in settings.get("shortcuts", [])
+        for alias in row["aliases"]
+    }
+    warnings = []
+    candidates = {}
+    host = occupied_commands()
+    for label, name, row, params in _auto_targets(settings, catalog, presets, personas):
+        options = row.get("auto_shortcut", {})
+        if not isinstance(options, dict) or not isinstance(
+            options.get("excluded", False), bool
+        ):
+            raise ShortcutError(f"{label}「{name}」的自动指令设置无效")
+        if options.get("excluded"):
+            continue
+        aliases = options.get("aliases", [])
+        if not isinstance(aliases, list) or not all(
+            isinstance(a, str) for a in aliases
+        ):
+            raise ShortcutError(f"{label}「{name}」的自动指令别名须为文本列表")
+        fallback = row.get("display_name") if label == "模型" else name
+        for alias in aliases or [fallback or name]:
+            alias = alias.strip()
+            key = alias.casefold()
+            source = f"{label}「{name}」"
+            if not re.fullmatch(r"[\w.-]{1,64}", alias):
+                warnings.append(f"{source}：指令名格式无效，请填写别名")
+            elif key in reserved or key in manual or key in host:
+                warnings.append(f"{source}：/{alias} 已被手动指令、保留字或宿主占用")
+            else:
+                candidates.setdefault(key, {})[source] = params
+    for key, matches in candidates.items():
+        if len(matches) > 1:
+            warnings.append(f"/{key} 重名：{'、'.join(matches)}，请设置不同别名")
+        else:
+            commands[key] = ("生图", next(iter(matches.values())), "")
+    return warnings
 
 
 def occupied_commands():

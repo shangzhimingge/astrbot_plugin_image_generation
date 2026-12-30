@@ -120,6 +120,13 @@
             </div>
           </div>
         </SaveBar>
+        <v-alert v-if="shortcutWarnings.length && (library || ['models', 'shortcuts'].includes(activeSection))"
+          type="warning" variant="tonal">
+          <details>
+            <summary>已保存配置中有 {{ shortcutWarnings.length }} 项自动指令被跳过，点击查看</summary>
+            <div v-for="(message, i) in shortcutWarnings" :key="i">{{ message }}</div>
+          </details>
+        </v-alert>
         <v-alert
           v-if="saveError"
           type="error"
@@ -337,6 +344,7 @@ const {
   here,
   renameLogical,
   rememberRename,
+  shortcutWarnings,
   applyPayload,
   discardConfig,
   saveLibrary,

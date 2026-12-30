@@ -5,6 +5,7 @@ import { modelGroups } from "./modelCatalog.mjs";
 import { useConfigSave } from "./useConfigSave.js";
 
 export function useConfigWorkspace(loaded, library) {
+  const shortcutWarnings = ref([]);
   const schema = ref({});
   const savedSnapshot = ref("");
   const serverBaseline = ref({});
@@ -104,6 +105,7 @@ export function useConfigWorkspace(loaded, library) {
   function applyPayload(data) {
     renames.value.clear();
     logicalRenames.value.clear();
+    shortcutWarnings.value = data.shortcut_warnings || [];
     schema.value = data.schema || {};
     serverBaseline.value = copy(data.config);
     const merged = mergeConfig(data.config);
@@ -145,6 +147,7 @@ export function useConfigWorkspace(loaded, library) {
       mergeConfig(data.config).prompt_templates,
       key,
     );
+    shortcutWarnings.value = data.shortcut_warnings || [];
     snapshot.prompt_templates = saved;
     draft.value.prompt_templates = next;
     savedSnapshot.value = JSON.stringify(snapshot);
@@ -208,6 +211,7 @@ export function useConfigWorkspace(loaded, library) {
     here,
     renameLogical,
     rememberRename,
+    shortcutWarnings,
     applyPayload,
     discardConfig,
     saveLibrary,

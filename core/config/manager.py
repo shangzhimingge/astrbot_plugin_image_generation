@@ -12,7 +12,7 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from ..oauth import CodexOAuthStore
 from ..routing.auto.validation import PREFIX, validate_routes
-from ..routing.catalog import AUTO, profiles, route_keys
+from ..routing.catalog import AUTO, ModelConfigError, profiles, route_keys
 from ..routing.logical import model_defaults
 from ..shared.constants import (
     ALL_LLM_TOOLS,
@@ -234,19 +234,21 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         self.generation.default_image_count = min(
             self.generation.default_image_count, self.generation.max_image_count
         )
-        self.command_index, self.shortcuts = self._compile_commands(
-            self._page_settings,
-            self.catalog,
-            self.presets,
-            self.personas,
-            check_host=check_host,
+        self.command_index, self.shortcuts, self.shortcut_warnings = (
+            self._compile_commands(
+                self._page_settings,
+                self.catalog,
+                self.presets,
+                self.personas,
+                check_host=check_host,
+            )
         )
         return self._plugin_config
 
     @staticmethod
     def _compile_commands(settings, catalog, presets, personas, *, check_host=False):
         from ..commands.parser import name_index
-        from ..model_command import compile_shortcuts
+        from ..model_command import add_auto_shortcuts, compile_shortcuts
 
         index = name_index(
             catalog,
@@ -254,9 +256,12 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             personas,
             settings.get("routing", {}).get("routes", {}),
         )
-        return index, compile_shortcuts(
+        commands = compile_shortcuts(
             settings.get("shortcuts", []), index, check_host=check_host
         )
+
+        warnings = add_auto_shortcuts(commands, settings, catalog, presets, personas)
+        return index, commands, warnings
 
     def _save_page_settings(self) -> None:
         """Persist Page-managed sections to `settings.json` (or fallback config)."""
@@ -448,7 +453,7 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         channel = cfg.get("cross_channel", {})
         model = cfg.get("cross_model", {})
         if not isinstance(channel, dict) or not isinstance(model, dict):
-            raise ValueError("回退策略格式无效")
+            raise ModelConfigError("回退策略格式无效")
         model_fallbacks = model.get("overrides", {})
         if not isinstance(model_fallbacks, dict) or not all(
             isinstance(k, str)
@@ -752,6 +757,7 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             "_plugin_config",
             "command_index",
             "shortcuts",
+            "shortcut_warnings",
         ):
             setattr(self, name, getattr(candidate, name))
 

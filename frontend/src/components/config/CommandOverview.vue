@@ -1,7 +1,14 @@
 <template>
   <section class="stat-card panel-card">
+    <h2 class="section-title">自动快捷指令</h2>
+    <p class="section-subtitle">开启后自动跟随名称。可在模板或模型编辑页设置指令别名或排除单项。手动指令优先，重名自动跳过。</p>
+    <div class="d-flex flex-wrap ga-4 mb-4">
+      <v-switch v-for="(label, key) in { presets: '预设', personas: '人设', models: '模型' }"
+        :key="key" v-model="config.auto_shortcuts[key]" :label="label"
+        class="flex-grow-0" color="primary" density="compact" hide-details />
+    </div>
     <div class="card-head">
-      <h2 class="section-title">快捷指令</h2>
+      <h2 class="section-title">手动快捷指令</h2>
       <v-btn
         color="primary"
         variant="flat"
