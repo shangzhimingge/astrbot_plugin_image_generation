@@ -261,6 +261,7 @@ class PageConfigMixin:
             "schema": self._plugin_config_schema(),
             "current_model": current_model,
             "available_models": self.plugin.config_manager.choices,
+            "automatic_commands": self.plugin.config_manager.refresh_shortcut_overview(),
             "shortcut_warnings": self.plugin.config_manager.shortcut_warnings,
             "session_models": self.plugin.session_model_store.all(),
             "known_sessions": await self._collect_known_sessions(),

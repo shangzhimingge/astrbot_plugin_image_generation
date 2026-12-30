@@ -9,6 +9,7 @@ from astrbot.core.star.register.star_handler import (
     get_handler_or_create,
     star_handlers_registry,
 )
+from astrbot.core.star.star import star_map
 
 from .commands.parser import ParsedCommand, defaults
 
@@ -23,7 +24,8 @@ TARGETS = {"生图", "生图任务", "生图取消", "生图模型", "预设"}
 def compile_shortcuts(rows, index, *, check_host=False):
     if not isinstance(rows, list):
         raise ShortcutError("快捷指令应为列表")
-    taken = TARGETS | (occupied_commands() if check_host else set())
+    taken = set(TARGETS)
+    host = command_owners() if check_host else {}
     result = {}
     for item in rows:
         if not isinstance(item, dict) or item.get("target") not in TARGETS:
@@ -49,11 +51,14 @@ def compile_shortcuts(rows, index, *, check_host=False):
             if not isinstance(alias, str) or not re.fullmatch(r"[\w.-]{1,64}", alias):
                 raise ShortcutError("快捷指令名称不能含空格、前缀或冒号")
             key = alias.casefold()
+            if not enabled:
+                continue
+            if key in host:
+                raise ShortcutError(f"快捷指令 /{alias} 已被插件「{host[key]}」占用")
             if key in taken:
                 raise ShortcutError(f"快捷指令重复或已被占用：{alias}")
             taken.add(key)
-            if enabled:
-                result[key] = (target, params, args.strip())
+            result[key] = (target, params, args.strip())
     return result
 
 
@@ -84,7 +89,26 @@ def _auto_targets(settings, catalog, presets, personas):
         yield "模型", name, row, ParsedCommand(model=name)
 
 
-def add_auto_shortcuts(commands, settings, catalog, presets, personas):
+def _target(command):
+    target, params, _ = command
+    if target != "生图":
+        return "/" + target
+    return (
+        " + ".join(
+            f"{kind}「{name}」"
+            for kind, names in (
+                ("模型", [params.model]),
+                ("预设", params.presets),
+                ("人设", params.personas),
+            )
+            for name in names
+            if name
+        )
+        or "/生图"
+    )
+
+
+def add_auto_shortcuts(commands, settings, catalog, presets, personas, *, rows=None):
     """Build runtime shortcuts only. Never choose a winner by list order."""
     flags = settings.get("auto_shortcuts", {})
     if not isinstance(flags, dict) or any(
@@ -94,56 +118,99 @@ def add_auto_shortcuts(commands, settings, catalog, presets, personas):
     if not any(flags.values()):
         return []
     reserved = TARGETS | {"auto", "自动"}
-    manual = {
-        alias.casefold()
-        for row in settings.get("shortcuts", [])
-        for alias in row["aliases"]
-    }
+    if rows is None:
+        rows = []
     warnings = []
     candidates = {}
-    host = occupied_commands()
+    host = command_owners()
     for label, name, row, params in _auto_targets(settings, catalog, presets, personas):
         options = row.get("auto_shortcut", {})
         if not isinstance(options, dict) or not isinstance(
             options.get("excluded", False), bool
         ):
             raise ShortcutError(f"{label}「{name}」的自动指令设置无效")
-        if options.get("excluded"):
-            continue
         aliases = options.get("aliases", [])
         if not isinstance(aliases, list) or not all(
             isinstance(a, str) for a in aliases
         ):
             raise ShortcutError(f"{label}「{name}」的自动指令别名须为文本列表")
         fallback = row.get("display_name") if label == "模型" else name
-        for alias in aliases or [fallback or name]:
+        source = f"{label}「{name}」"
+        report = {
+            "kind": label,
+            "name": name,
+            "default": fallback or name,
+            "active": [],
+            "manual": [],
+            "skipped": [],
+            "excluded": bool(options.get("excluded")),
+        }
+        rows.append(report)
+        if report["excluded"]:
+            continue
+        for alias in dict.fromkeys(aliases or [fallback or name]):
             alias = alias.strip()
             key = alias.casefold()
-            source = f"{label}「{name}」"
             if not re.fullmatch(r"[\w.-]{1,64}", alias):
-                warnings.append(f"{source}：指令名格式无效，请填写别名")
-            elif key in reserved or key in manual or key in host:
-                warnings.append(f"{source}：/{alias} 已被手动指令、保留字或宿主占用")
+                reason = "格式无效，请填写别名"
+            elif key in host:
+                reason = f"已被插件「{host[key]}」占用"
+            elif key in commands:
+                manual = commands[key]
+                other = manual[1]
+                if (
+                    manual[0] == "生图"
+                    and other.model.casefold() == params.model.casefold()
+                    and other.presets == params.presets
+                    and other.personas == params.personas
+                ):
+                    report["manual"].append(alias)
+                    continue
+                reason = f"手动指令已指向{_target(manual)}"
+            elif key in reserved:
+                reason = "属于保留指令"
             else:
-                candidates.setdefault(key, {})[source] = params
+                candidates.setdefault(key, {})[source] = (params, report, alias)
+                continue
+            report["skipped"].append(alias)
+            warnings.append(f"{source}：/{alias} {reason}")
     for key, matches in candidates.items():
         if len(matches) > 1:
             warnings.append(f"/{key} 重名：{'、'.join(matches)}，请设置不同别名")
+            for _, report, alias in matches.values():
+                report["skipped"].append(alias)
         else:
-            commands[key] = ("生图", next(iter(matches.values())), "")
+            params, report, alias = next(iter(matches.values()))
+            commands[key] = ("生图", params, "")
+            report["active"].append(alias)
     return warnings
 
 
-def occupied_commands():
-    return {
-        name.casefold()
-        for handler in star_handlers_registry.get_handlers_by_event_type(
-            EventType.AdapterMessageEvent, only_activated=True
+def _host_commands():
+    for handler in star_handlers_registry.get_handlers_by_event_type(
+        EventType.AdapterMessageEvent, only_activated=True
+    ):
+        for item in handler.event_filters:
+            if isinstance(item, (CommandFilter, CommandGroupFilter)):
+                for name in item.get_complete_command_names():
+                    yield name.casefold(), handler.handler_module_path
+
+
+def command_owners():
+    owners = {}
+    for key, path in _host_commands():
+        plugin = star_map.get(path)
+        owner = (
+            getattr(plugin, "display_name", None)
+            or getattr(plugin, "name", None)
+            or path
         )
-        for item in handler.event_filters
-        if isinstance(item, (CommandFilter, CommandGroupFilter))
-        for name in item.get_complete_command_names()
-    }
+        owners.setdefault(key, set()).add(owner)
+    return {key: "、".join(sorted(names)) for key, names in owners.items()}
+
+
+def occupied_commands():
+    return {key for key, _ in _host_commands()}
 
 
 class ImageCommandFilter(CommandFilter):

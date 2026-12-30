@@ -344,6 +344,8 @@ const {
   here,
   renameLogical,
   rememberRename,
+  automaticCommands,
+  saveAutomaticCommand,
   shortcutWarnings,
   applyPayload,
   discardConfig,
@@ -455,6 +457,21 @@ function addShortcut(parameters) {
   emit("configure");
 }
 provide("addShortcut", addShortcut);
+provide("automaticCommands", {
+  rows: automaticCommands,
+  dirty: hasDraft,
+  async save(row, options) {
+    if (hasDraft.value) throw Error("请先保存或撤销其他草稿");
+    saving.value = true;
+    try {
+      const data = await saveAutomaticCommand(row, options);
+      notify(data.reloaded ? "已重新加载服务器配置" : "自动指令配置已保存");
+      emit("config-saved");
+    } finally {
+      saving.value = false;
+    }
+  },
+});
 
 const sections = computed(() => [
   {

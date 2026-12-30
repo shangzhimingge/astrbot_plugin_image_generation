@@ -246,7 +246,9 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         return self._plugin_config
 
     @staticmethod
-    def _compile_commands(settings, catalog, presets, personas, *, check_host=False):
+    def _compile_commands(
+        settings, catalog, presets, personas, *, check_host=False, rows=None
+    ):
         from ..commands.parser import name_index
         from ..model_command import add_auto_shortcuts, compile_shortcuts
 
@@ -260,8 +262,24 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             settings.get("shortcuts", []), index, check_host=check_host
         )
 
-        warnings = add_auto_shortcuts(commands, settings, catalog, presets, personas)
+        warnings = add_auto_shortcuts(
+            commands, settings, catalog, presets, personas, rows=rows
+        )
         return index, commands, warnings
+
+    def refresh_shortcut_overview(self):
+        """Refresh runtime bindings after host plugins were enabled or disabled."""
+        rows = []
+        self.command_index, self.shortcuts, self.shortcut_warnings = (
+            self._compile_commands(
+                self._page_settings,
+                self.catalog,
+                self.presets,
+                self.personas,
+                rows=rows,
+            )
+        )
+        return rows
 
     def _save_page_settings(self) -> None:
         """Persist Page-managed sections to `settings.json` (or fallback config)."""

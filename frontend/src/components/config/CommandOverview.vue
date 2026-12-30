@@ -7,6 +7,7 @@
         :key="key" v-model="config.auto_shortcuts[key]" :label="label"
         class="flex-grow-0" color="primary" density="compact" hide-details />
     </div>
+    <AutomaticCommandList :config="config" />
     <div class="card-head">
       <h2 class="section-title">手动快捷指令</h2>
       <v-btn
@@ -206,6 +207,7 @@
   </section>
 </template>
 <script setup>
+import AutomaticCommandList from "./AutomaticCommandList.vue";
 import { RESOLUTIONS } from "../../utils";
 import { UNSPECIFIED } from "../../constants/options.mjs";
 import DeleteButton from "../common/DeleteButton.vue";

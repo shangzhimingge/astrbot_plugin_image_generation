@@ -33,7 +33,7 @@ def test_library_reload_and_command_updates(manager, tmp_path):
 
 
 def test_collision_and_manual_priority(manager, monkeypatch):
-    monkeypatch.setattr(model_command, "occupied_commands", lambda: {"帮助"})
+    monkeypatch.setattr(model_command, "command_owners", lambda: {"帮助": "测试插件"})
     cfg = manager.export_full_config()
     cfg["auto_shortcuts"].update(presets=True, personas=True)
     cfg["shortcuts"] = [{"aliases": ["画"], "target": "生图任务"}]
@@ -133,3 +133,77 @@ def test_custom_aliases_survive_toggle_and_rename(manager):
     manager.save_full_config({"shortcuts": [{"target": "预设", "aliases": ["青"]}]})
     assert manager.shortcuts["青"][0] == "预设"
     assert "leaf" in manager.shortcuts
+
+
+def test_manual_model_handoff(manager):
+    cfg = manager.export_full_config()
+    cfg["api_providers"] = [
+        {
+            "__template_key": "custom_http",
+            "name": "demo",
+            "base_url": "https://example.com",
+            "available_models": ["anime", "photo"],
+            "capability_options": ["文生图"],
+        }
+    ]
+    cfg["auto_shortcuts"]["models"] = True
+    manual = {
+        "aliases": ["Anime"],
+        "target": "生图",
+        "parameters": {"model": "anime", "prompt": "soft", "count": 2},
+    }
+    cfg["shortcuts"] = [manual]
+    manager.save_full_config(cfg)
+    rows = {row["name"]: row for row in manager.refresh_shortcut_overview()}
+    assert not manager.shortcut_warnings
+    assert rows["anime"]["manual"] == ["anime"]
+    assert rows["photo"]["active"] == ["photo"]
+    assert manager.shortcuts["anime"][1].prompt == "soft"
+    assert manager.shortcuts["anime"][1].count == 2
+    manual["parameters"]["model"] = "photo"
+    manager.save_full_config(cfg)
+    assert "模型「photo」" in manager.shortcut_warnings[0]
+    assert manager.shortcuts["anime"][1].model == "photo"
+    manual["enabled"] = False
+    manager.save_full_config(cfg)
+    assert manager.shortcuts["anime"][1].model == "anime"
+    assert not manager.shortcut_warnings
+
+
+def test_owner_and_overview_updates(manager, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        model_command.star_map, "other.plugin", SimpleNamespace(display_name="绘图助手")
+    )
+    monkeypatch.setattr(
+        model_command, "_host_commands", lambda: iter([("夜景", "other.plugin")])
+    )
+    manager.save_preset_template(name="夜景", prompt="night")
+    manager.save_full_config({"auto_shortcuts": {"presets": True}})
+    assert "绘图助手" in manager.shortcut_warnings[0]
+    assert manager.refresh_shortcut_overview()[0]["skipped"] == ["夜景"]
+    monkeypatch.setattr(model_command, "_host_commands", lambda: iter([]))
+    assert manager.refresh_shortcut_overview()[0]["active"] == ["夜景"]
+    assert "夜景" in manager.shortcuts
+    cfg = manager.export_full_config()
+    row = cfg["prompt_templates"]["preset_templates"][0]
+    row["auto_shortcut"] = {"excluded": True}
+    manager.save_full_config(cfg)
+    assert manager.refresh_shortcut_overview()[0]["excluded"]
+    assert not manager.shortcuts
+
+
+@pytest.mark.parametrize("kind", ["presets", "personas"])
+def test_matching_templates(manager, kind):
+    key = "preset_templates" if kind == "presets" else kind
+    cfg = manager.export_full_config()
+    cfg["prompt_templates"][key] = [{"name": "蓝", "prompt": "blue"}]
+    cfg["auto_shortcuts"][kind] = True
+    cfg["shortcuts"] = [
+        {"aliases": ["蓝"], "target": "生图", "parameters": {kind: ["蓝"], "count": 2}}
+    ]
+    manager.save_full_config(cfg)
+    assert not manager.shortcut_warnings
+    assert manager.refresh_shortcut_overview()[0]["manual"] == ["蓝"]
+    assert manager.shortcuts["蓝"][1].count == 2
