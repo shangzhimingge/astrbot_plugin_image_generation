@@ -138,6 +138,7 @@
         <AutoShortcut v-if="page === 'basic'" :key="current.id + '-shortcut'"
           :enabled="config.auto_shortcuts?.models"
           :name="current.defaults.display_name || current.id"
+          :model-aliases="current.defaults.aliases"
           :model-value="current.defaults.auto_shortcut"
           @update:model-value="updateCommon({ ...current.defaults, auto_shortcut: $event })" />
       </section>

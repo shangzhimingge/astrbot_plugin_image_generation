@@ -1,36 +1,38 @@
 <template>
   <section v-if="rows.length" class="mb-6">
-    <div class="d-flex align-center flex-wrap ga-2 mb-2">
-      <strong>已生效的自动指令 · {{ count }}</strong>
-      <v-spacer />
+    <details class="command-overview">
+      <summary class="py-2">
+        <strong>自动指令管理</strong>
+        <span class="text-caption ml-2">已生效 {{ count }} 条 · 共 {{ rows.length }} 项</span>
+      </summary>
       <FormField v-if="rows.length > 5" v-model="query" kind="text-field"
         placeholder="搜索名称、别名或类型" clearable hide-details density="compact" />
-    </div>
-    <p class="text-caption mb-2">
-      {{ dirty ? "列表显示已保存的状态。请先保存或撤销其他草稿，再编辑指令。" : "手动接管的指令使用下方手动配置，不重复计数。" }}
-    </p>
-    <div class="command-list">
-      <div v-for="row in filtered" :key="row.kind + ':' + row.name"
-        class="d-flex align-center flex-wrap ga-2 py-2 border-b">
-        <span class="text-caption">{{ row.kind }}</span>
-        <strong class="text-break">{{ row.name }}</strong>
-        <v-chip v-for="alias in row.active" :key="alias" color="primary" size="small">/{{ alias }}</v-chip>
-        <v-chip v-for="alias in row.manual" :key="alias" size="small">/{{ alias }} · 手动接管</v-chip>
-        <v-chip v-for="alias in row.skipped" :key="alias" color="warning" size="small">/{{ alias }} · 已跳过</v-chip>
-        <span v-if="row.excluded" class="text-caption">已排除</span>
-        <v-spacer />
-        <v-btn variant="text" size="small" :disabled="dirty" @click="edit(row)">编辑</v-btn>
-        <v-btn variant="tonal" size="small" :disabled="dirty"
-          @click="save(row, { ...settings(row), excluded: !row.excluded })">
-          {{ row.excluded ? "恢复" : "排除" }}
-        </v-btn>
+      <p class="text-caption mb-2">
+        {{ dirty ? "列表显示已保存的状态。请先保存或撤销其他草稿，再编辑指令。" : "手动接管的指令使用下方手动配置，不重复计数。" }}
+      </p>
+      <div class="command-list">
+        <div v-for="row in filtered" :key="row.kind + ':' + row.name"
+          class="d-flex align-center flex-wrap ga-2 py-2 border-b">
+          <span class="text-caption">{{ row.kind }}</span>
+          <strong class="text-break">{{ row.name }}</strong>
+          <v-chip v-for="alias in row.active" :key="alias" color="primary" size="small">/{{ alias }}</v-chip>
+          <v-chip v-for="alias in row.manual" :key="alias" size="small">/{{ alias }} · 手动接管</v-chip>
+          <v-chip v-for="alias in row.skipped" :key="alias" color="warning" size="small">/{{ alias }} · 已跳过</v-chip>
+          <span v-if="row.excluded" class="text-caption">已排除</span>
+          <v-spacer />
+          <v-btn variant="text" size="small" :disabled="dirty" @click="edit(row)">编辑</v-btn>
+          <v-btn variant="tonal" size="small" :disabled="dirty"
+            @click="save(row, { ...settings(row), excluded: !row.excluded })">
+            {{ row.excluded ? "恢复" : "排除" }}
+          </v-btn>
+        </div>
+        <p v-if="!filtered.length">没有匹配的自动指令</p>
       </div>
-      <p v-if="!filtered.length">没有匹配的自动指令</p>
-    </div>
+    </details>
     <v-dialog v-model="opened" max-width="520" :persistent="busy">
       <v-card v-if="current" class="pa-5">
         <h3 class="mb-3">{{ current.kind }} · {{ current.name }}</h3>
-        <AutoShortcut v-model="options" :name="current.default" enabled />
+        <AutoShortcut v-model="options" :name="current.default" :model-aliases="current.model_aliases" enabled />
         <v-card-actions>
           <v-spacer />
           <v-btn :disabled="busy" @click="opened = false">取消</v-btn>
@@ -86,5 +88,7 @@ async function save(row, next) {
 }
 </script>
 <style scoped>
+.command-overview > summary { cursor: pointer; user-select: none; }
+.command-overview > summary::marker { color: rgb(var(--v-theme-primary)); }
 .command-list { max-height: 360px; overflow-y: auto; }
 </style>

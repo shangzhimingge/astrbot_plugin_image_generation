@@ -68,13 +68,16 @@ def test_model_and_runtime_filter(manager, monkeypatch):
         }
         for name in ["one", "two"]
     ]
-    cfg["models"] = {"anime": {"display_name": "动漫"}}
+    cfg["models"] = {"anime": {"display_name": "动漫", "aliases": ["绘画", "Draw"]}}
     cfg["auto_shortcuts"]["models"] = True
     manager.save_full_config(cfg)
-    assert set(manager.shortcuts) == {"动漫"}
-    cfg["models"]["anime"]["auto_shortcut"] = {"aliases": ["绘画"]}
+    assert set(manager.shortcuts) == {"动漫", "绘画", "draw"}
+    cfg["models"]["anime"]["auto_shortcut"] = {"aliases": ["画画", "draw"]}
     manager.save_full_config(cfg)
-    assert set(manager.shortcuts) == {"绘画"}
+    assert set(manager.shortcuts) == {"绘画", "画画", "draw"}
+    row = manager.refresh_shortcut_overview()[0]
+    assert row["active"] == ["画画", "draw", "绘画"]
+    assert not row["skipped"]
     cmd = model_command.ImageCommandFilter("生图")
     cmd.manager = manager
     cmd.target = "生图"
@@ -89,6 +92,12 @@ def test_model_and_runtime_filter(manager, monkeypatch):
     assert parsed.model == "anime" and parsed.prompt == "春天"
     monkeypatch.setattr(model_command, "occupied_commands", lambda: {"绘画"})
     assert not cmd.filter(event, {})
+    cfg["models"]["anime"]["aliases"] = ["插图"]
+    manager.save_full_config(cfg)
+    assert set(manager.shortcuts) == {"插图", "画画", "draw"}
+    cfg["auto_shortcuts"]["models"] = False
+    manager.save_full_config(cfg)
+    assert not manager.shortcuts
 
 
 def test_partial_page_save_and_rollback(manager, tmp_path):

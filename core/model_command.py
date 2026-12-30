@@ -135,11 +135,17 @@ def add_auto_shortcuts(commands, settings, catalog, presets, personas, *, rows=N
         ):
             raise ShortcutError(f"{label}「{name}」的自动指令别名须为文本列表")
         fallback = row.get("display_name") if label == "模型" else name
+        model_aliases = (row.get("aliases") or []) if label == "模型" else []
+        if not isinstance(model_aliases, list) or not all(
+            isinstance(a, str) for a in model_aliases
+        ):
+            raise ShortcutError(f"模型「{name}」的别名须为文本列表")
         source = f"{label}「{name}」"
         report = {
             "kind": label,
             "name": name,
             "default": fallback or name,
+            "model_aliases": model_aliases,
             "active": [],
             "manual": [],
             "skipped": [],
@@ -148,9 +154,13 @@ def add_auto_shortcuts(commands, settings, catalog, presets, personas, *, rows=N
         rows.append(report)
         if report["excluded"]:
             continue
-        for alias in dict.fromkeys(aliases or [fallback or name]):
+        seen = set()
+        for alias in [*(aliases or [fallback or name]), *model_aliases]:
             alias = alias.strip()
             key = alias.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
             if not re.fullmatch(r"[\w.-]{1,64}", alias):
                 reason = "格式无效，请填写别名"
             elif key in host:

@@ -14,18 +14,32 @@
       :model-value="modelValue.aliases || []"
       @update:model-value="update({ aliases: $event || [] })"
     />
+    <p v-if="modelAliases.length && !modelValue.excluded" class="text-caption mt-2">
+      同步模型别名（请在模型管理中修改）：{{ modelAliases.join("、") }}
+    </p>
     <p class="text-caption mt-2">
       {{ !enabled ? '该类总开关已关闭，可在「指令与 LLM 工具 → 快捷指令」开启。'
         : modelValue.excluded ? '不影响手动配置的快捷指令。'
-        : '保存后尝试启用：' + (modelValue.aliases?.length ? modelValue.aliases : [name || '名称']).map(a => '/' + a).join('、') }}
+        : '保存后尝试启用：' + preview }}
     </p>
   </div>
 </template>
 <script setup>
+import { computed } from "vue";
 const props = defineProps({
   name: String,
+  modelAliases: { type: Array, default: () => [] },
   enabled: Boolean,
   modelValue: { type: Object, default: () => ({}) },
+});
+const preview = computed(() => {
+  const names = props.modelValue.aliases?.length ? props.modelValue.aliases : [props.name || "名称"];
+  const unique = new Map();
+  for (const alias of [...names, ...props.modelAliases]) {
+    const key = alias.trim().toLowerCase();
+    if (!unique.has(key)) unique.set(key, "/" + alias.trim());
+  }
+  return [...unique.values()].join("、");
 });
 const emit = defineEmits(["update:modelValue"]);
 function update(patch) {
