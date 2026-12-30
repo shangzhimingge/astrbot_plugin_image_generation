@@ -106,7 +106,7 @@ class PublicResolver(aiohttp.resolver.ThreadedResolver):
 
 
 async def download(raw, base, headers, timeout):
-    if re.search(r"(?:^|/|%2f)(?:\.|%2e){2}(?:/|%2f|$)", raw, flags=re.I):
+    if re.search(r"(?:^|/|%2f)(?:\.|%2e){2}(?:/|%2f|$)", raw, flags=re.IGNORECASE):
         raise ProtocolError("图片地址含非法路径段")
     target = base.join(URL(raw))
     if (
@@ -120,19 +120,21 @@ async def download(raw, base, headers, timeout):
     if not same and aiohttp.helpers.is_ip_address(target.raw_host):
         public_ip(target.raw_host)
     connector = aiohttp.TCPConnector(resolver=None if same else PublicResolver())
-    async with aiohttp.ClientSession(
-        connector=connector, cookie_jar=aiohttp.DummyCookieJar()
-    ) as session:
-        async with session.get(
+    async with (
+        aiohttp.ClientSession(
+            connector=connector, cookie_jar=aiohttp.DummyCookieJar()
+        ) as session,
+        session.get(
             target,
             headers=headers if same else {},
             timeout=timeout,
             allow_redirects=False,
-        ) as response:
-            if response.status != 200 or not response.content_type.startswith("image/"):
-                raise ProtocolError("下载图片失败或出现重定向")
-            return await asyncio.to_thread(
-                verify_image,
-                await bounded_read(response, MAX_IMAGE),
-                response.content_type,
-            )
+        ) as response,
+    ):
+        if response.status != 200 or not response.content_type.startswith("image/"):
+            raise ProtocolError("下载图片失败或出现重定向")
+        return await asyncio.to_thread(
+            verify_image,
+            await bounded_read(response, MAX_IMAGE),
+            response.content_type,
+        )

@@ -72,9 +72,6 @@ class ConfigProviderParserMixin:
                 continue
             if parsed := self._parse_provider_config(provider_item, gen_cfg):
                 provider_configs.append(parsed)
-        from ..adapters.scheduling import merge_limits
-
-        merge_limits(provider_configs)
         return provider_configs
 
     def _parse_provider_config(
@@ -97,18 +94,13 @@ class ConfigProviderParserMixin:
         from ..adapters.scheduling import validate_schedule
 
         validate_schedule(provider_item)
-        policy = provider_item.get("retry_policy", "legacy")
         attempts = self._get_provider_int_override(
-            provider_item if policy == "legacy" else {},
+            provider_item,
             gen_cfg,
             "max_retry_attempts",
             DEFAULT_MAX_RETRY_ATTEMPTS,
             min_value=0,
         )
-        if policy == "disabled":
-            attempts = 1
-        elif policy == "custom":
-            attempts = 1 + provider_item.get("retry_count", 0)
         return AdapterConfig(
             type=adapter_type,
             name=str(provider_item.get("name", "")).strip(),
@@ -155,7 +147,13 @@ class ConfigProviderParserMixin:
                 list(DEFAULT_NON_RETRYABLE_ERROR_KEYWORDS),
             ),
             capability_options=self._parse_capability_options(provider_item),
-            extra=self._parse_provider_extra(adapter_type, provider_item),
+            extra={
+                **self._parse_provider_extra(adapter_type, provider_item),
+                "_retry_errors": gen_cfg.get(
+                    "failures", ["limit", "network", "server", "other"]
+                ),
+                "_retry_interval": gen_cfg.get("interval_ms", 0),
+            },
         )
 
     def _parse_adapter_type(self, provider_item: dict[str, Any]) -> AdapterType | None:
@@ -230,7 +228,6 @@ class ConfigProviderParserMixin:
         model_setting: str,
         *,
         require_listed_model: bool = False,
-        model_order: list[str] | None = None,
     ) -> AdapterConfig | None:
         """Resolve one explicit `provider/model` setting against provider configs."""
         if "/" not in model_setting:
@@ -249,7 +246,7 @@ class ConfigProviderParserMixin:
                 and target_model not in cfg.available_models
             ):
                 continue
-            from .profiles import model_row
+            from ..routing.catalog import model_row
 
             row = model_row(cfg, target_model)
             capabilities = dict(cfg.capability_options)
@@ -257,6 +254,12 @@ class ConfigProviderParserMixin:
                 capabilities["aspect_ratio"] = True
             if row.get("resolutions"):
                 capabilities["resolution"] = True
+            for flag, capability in (
+                ("supports_ratio", "aspect_ratio"),
+                ("supports_resolution", "resolution"),
+            ):
+                if flag in row:
+                    capabilities[capability] = row[flag]
             if "references" in row:
                 capabilities["image_to_image"] = row["references"] != "none"
             if "text_to_image" in row:
@@ -267,68 +270,15 @@ class ConfigProviderParserMixin:
                 model=target_model,
                 available_models=self._build_model_choices(
                     provider_configs,
-                    model_order=model_order,
                 ),
             )
-        return None
-
-    def _select_adapter_config(
-        self,
-        provider_configs: list[AdapterConfig],
-        model_setting: str,
-        *,
-        model_order: list[str] | None = None,
-    ) -> AdapterConfig | None:
-        """Select active provider config and attach full model choices."""
-        if matched := self._match_adapter_config(
-            provider_configs,
-            model_setting,
-            model_order=model_order,
-        ):
-            return matched
-
-        ordered_choices = self._build_model_choices(
-            provider_configs,
-            model_order=model_order,
-        )
-        if ordered_choices:
-            first_choice = ordered_choices[0]
-            if matched := self._match_adapter_config(
-                provider_configs,
-                first_choice,
-                model_order=model_order,
-            ):
-                logger.info(
-                    f"{LOG} 未匹配到当前模型配置，默认使用: {safe_log_text(first_choice)}"
-                )
-                return matched
-
-        if provider_configs:
-            matched_config = provider_configs[0]
-            current_model = (
-                matched_config.available_models[0]
-                if matched_config.available_models
-                else ""
-            )
-            logger.info(
-                f"{LOG} 未匹配到当前模型配置，默认使用: {safe_log_text(matched_config.name)}/{safe_log_text(current_model)}"
-            )
-            return replace(
-                matched_config,
-                model=current_model,
-                available_models=ordered_choices,
-            )
-
-        logger.error(f"{LOG} 未找到任何有效的生图模型配置")
         return None
 
     def _build_model_choices(
         self,
         provider_configs: list[AdapterConfig],
-        *,
-        model_order: list[str] | None = None,
     ) -> list[str]:
-        """Build display model choices in provider/model format respecting `model_order`."""
+        """Build display model choices in provider/model format."""
         natural: list[str] = []
         seen: set[str] = set()
         for cfg in provider_configs:
@@ -339,19 +289,7 @@ class ConfigProviderParserMixin:
                     seen.add(key)
                     natural.append(key)
 
-        if not model_order:
-            return natural
-
-        ordered: list[str] = []
-        placed: set[str] = set()
-        for key in model_order:
-            if key in seen and key not in placed:
-                placed.add(key)
-                ordered.append(key)
-        for key in natural:
-            if key not in placed:
-                ordered.append(key)
-        return ordered
+        return natural
 
     def _parse_capability_options(
         self, provider_item: dict[str, Any]

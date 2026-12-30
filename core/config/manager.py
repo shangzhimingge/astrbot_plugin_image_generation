@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,9 +11,11 @@ from astrbot.api import logger
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from ..oauth import CodexOAuthStore
+from ..routing.auto.validation import PREFIX, validate_routes
+from ..routing.catalog import AUTO, ModelConfigError, profiles, route_keys
+from ..routing.logical import model_defaults
 from ..shared.constants import (
     ALL_LLM_TOOLS,
-    ALL_PROMPT_BODY_TEMPLATE_MATCH_ITEMS,
     ALL_RESULT_INFO_ITEMS,
     DEFAULT_ASPECT_RATIO,
     DEFAULT_AUDIT_MAX_RETRY_ATTEMPTS,
@@ -29,6 +32,7 @@ from ..shared.constants import (
     DEFAULT_MAX_IMAGE_SIZE_MB,
     DEFAULT_MAX_IMAGES_PER_MESSAGE,
     DEFAULT_MAX_QUEUED_GENERATION_TASKS,
+    DEFAULT_MAX_RETRY_ATTEMPTS,
     DEFAULT_MAX_RUNNING_GENERATION_TASKS,
     DEFAULT_NON_RETRYABLE_ERROR_KEYWORDS,
     DEFAULT_NON_RETRYABLE_STATUS_CODES,
@@ -43,8 +47,6 @@ from ..shared.constants import (
     LLM_TOOL_PRESET_EDIT,
     LLM_TOOL_PRESET_QUERY,
     LLM_TOOL_TASK_MANAGEMENT,
-    PROMPT_BODY_MATCH_PERSONA,
-    PROMPT_BODY_MATCH_PRESET,
     RESULT_INFO_COUNT,
     RESULT_INFO_DURATION,
     RESULT_INFO_MODEL,
@@ -64,7 +66,6 @@ from .models import (
     SafetyAuditSettings,
     UsageSettings,
 )
-from .profiles import profiles
 from .provider_parser import ConfigProviderParserMixin
 from .store import (
     PAGE_CONFIG_KEYS,
@@ -72,8 +73,8 @@ from .store import (
     default_page_settings,
     load_provider_templates,
 )
-from .templates import PRESETS_MIGRATED_FIELD, ConfigTemplateStoreMixin
-from .validator import ConfigValidator
+from .templates import ConfigTemplateStoreMixin
+from .validator import ConfigValidator, normalize_settings, validate_settings
 
 __all__ = (
     "LLM_TOOL_IMAGE_GENERATION",
@@ -99,13 +100,6 @@ __all__ = (
 
 
 LOG = log_prefix("Config")
-HIDDEN_PAGE_PRESERVE_PATHS: tuple[tuple[str, str], ...] = (
-    ("user_limits", "enable_daily_limit"),
-    ("user_limits", "daily_limit_count"),
-    ("user_limits", "daily_limits_migrated"),
-    ("prompt_templates", "presets"),
-    ("prompt_templates", "presets_migrated"),
-)
 
 
 class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
@@ -121,7 +115,7 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         """Initialize the configuration manager.
 
         Args:
-            config: Native AstrBot config used for legacy migration and standalone callers.
+            config: In-memory settings for standalone callers.
             settings_file: Optional path to the standalone `settings.json`
                 storing all Page-managed sections. When omitted, all sections
                 are read from and written to `config` directly.
@@ -133,13 +127,9 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             PageSettingsStore(settings_file) if settings_file is not None else None
         )
         self._page_settings: dict[str, Any] = (
-            self._page_store.load_or_migrate(
-                {} if getattr(config, "first_deploy", False) else config
-            )
-            if self._page_store is not None
-            else config
+            self._page_store.load() if self._page_store is not None else config
         )
-        task_history_defaults = default_page_settings()["generation_task_history"]
+        task_history_defaults = default_page_settings()["history"]
         self._page_validator = ConfigValidator(
             {
                 "api_providers": {
@@ -147,7 +137,7 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
                     "templates": load_provider_templates(),
                     "default": [],
                 },
-                "generation_task_history": {
+                "history": {
                     "type": "object",
                     "default": task_history_defaults,
                     "items": {
@@ -168,82 +158,128 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
 
     def load(self) -> PluginConfig:
         """Load and parse plugin configuration."""
-        self._migrate_daily_limits()
         self._validate_config_values()
+        return self._parse_settings()
 
+    def _parse_settings(self, *, check_host=False):
         gen_cfg = self._get_config_section("generation")
         generation_runtime_cfg = self._get_config_section("generation_runtime")
         user_limits_cfg = self._get_config_section("user_limits")
         safety_cfg = self._get_config_section("safety_audit")
         prompt_templates_cfg = self._get_config_section("prompt_templates")
-        if migrated := self.migrate_legacy_presets():
-            logger.info(
-                f"{LOG} 已将 {migrated} 个旧版预设迁移到预设模板，旧配置保持不变"
-            )
-        generation_task_history_cfg = self._get_config_section(
-            "generation_task_history"
-        )
-        model_routing_cfg = self._get_config_section("model_routing")
+        generation_task_history_cfg = self._get_config_section("history")
+        model_routing_cfg = self._get_config_section("routing")
         api_providers_raw = self._page_settings.get("api_providers", [])
 
-        fallback_runtime_cfg = generation_runtime_cfg or gen_cfg
-        all_provider_configs = self._load_provider_configs(
-            api_providers_raw,
-            fallback_runtime_cfg,
-        )
-        self.catalog = profiles(all_provider_configs)
-        self.shortcuts = {
-            cmd.casefold(): key
-            for key, row in self.catalog.items()
-            for cmd in row["shortcut_commands"]
+        retry = self._get_config_section("retry")
+        runtime = {
+            **generation_runtime_cfg,
+            **retry,
+            "max_retry_attempts": retry.get("max_attempts", DEFAULT_MAX_RETRY_ATTEMPTS),
         }
-        from ..model_command import command_aliases
+        inputs = (
+            api_providers_raw,
+            runtime,
+            self._page_settings.get("models", {}),
+        )
+        if getattr(self, "_provider_inputs", None) != inputs:
+            providers = self._configured_providers(*inputs)
+            catalog = profiles(providers)
+            self._provider_inputs = copy.deepcopy(inputs)
+            self._all_provider_configs = providers
+            self.catalog = catalog
+        all_provider_configs = self._all_provider_configs
+        self.routes = validate_routes(model_routing_cfg, self.catalog)
+        self.default_choice = self._get_str(model_routing_cfg, "default_model", "")
+        model_routing_settings = self.parse_model_routing_settings(
+            self._get_config_section("failover")
+        )
 
-        self.command_aliases = command_aliases(model_routing_cfg, self.shortcuts)
-        self.show_route = model_routing_cfg.get("show_route") is True
-        self.auto_route = model_routing_cfg.get("auto_route") is True
-        self.prefer_session = model_routing_cfg.get("prefer_session", True) is True
-        self._all_provider_configs = all_provider_configs
-        model_routing_settings = self._parse_model_routing_settings(model_routing_cfg)
-
+        defaults = route_keys(
+            self.catalog,
+            self.default_choice,
+        )
+        if not defaults and (
+            not self.default_choice
+            or self.default_choice.startswith(PREFIX)
+            or self.default_choice.casefold() in AUTO
+        ):
+            defaults = [
+                k
+                for k in self._build_model_choices(all_provider_configs)
+                if self.catalog[k]["enabled"]
+            ]
         self._plugin_config = PluginConfig(
-            adapter_config=self._select_adapter_config(
+            adapter_config=self._match_adapter_config(
                 all_provider_configs,
-                self._get_str(gen_cfg, "model", ""),
-                model_order=model_routing_settings.model_order,
-            ),
+                defaults[0],
+            )
+            if defaults
+            else None,
             usage_settings=self._parse_usage_settings(user_limits_cfg),
             generation_settings=self._parse_generation_settings(
                 gen_cfg,
-                generation_runtime_cfg,
+                runtime,
                 generation_task_history_cfg,
             ),
             model_routing_settings=model_routing_settings,
             safety_audit_settings=self._parse_safety_audit_settings(safety_cfg),
             presets=self._load_presets(
-                prompt_templates_cfg.get("presets", []),
                 prompt_templates_cfg.get("preset_templates", []),
-                migrated=bool(prompt_templates_cfg.get(PRESETS_MIGRATED_FIELD)),
             ),
             personas=self._load_personas(prompt_templates_cfg.get("personas", [])),
-            prompt_body_template_match=self._parse_prompt_body_template_match(
-                prompt_templates_cfg
-            ),
             enabled_llm_tools=set(self._page_settings["enable_llm_tool"]),
         )
 
-        self._refresh_template_commands()
+        self.generation.default_image_count = min(
+            self.generation.default_image_count, self.generation.max_image_count
+        )
+        self.command_index, self.shortcuts, self.shortcut_warnings = (
+            self._compile_commands(
+                self._page_settings,
+                self.catalog,
+                self.presets,
+                self.personas,
+                check_host=check_host,
+            )
+        )
         return self._plugin_config
 
-    def _refresh_template_commands(self):
-        from ..model_command import template_commands
+    @staticmethod
+    def _compile_commands(
+        settings, catalog, presets, personas, *, check_host=False, rows=None
+    ):
+        from ..commands.parser import name_index
+        from ..model_command import add_auto_shortcuts, compile_shortcuts
 
-        self.template_commands = template_commands(
-            self.presets,
-            self.personas,
-            set(self.shortcuts) | self.command_aliases,
-            self._get_config_section("prompt_templates").get("shortcuts_enabled"),
+        index = name_index(
+            catalog,
+            presets,
+            personas,
+            settings.get("routing", {}).get("routes", {}),
         )
+        commands = compile_shortcuts(
+            settings.get("shortcuts", []), index, check_host=check_host
+        )
+
+        warnings = add_auto_shortcuts(
+            commands, settings, catalog, presets, personas, rows=rows
+        )
+        return index, commands, warnings
+
+    def refresh_shortcut_overview(self):
+        """Refresh runtime bindings after host plugins were enabled or disabled."""
+        rows = []
+        self.command_index, self.shortcuts, self.shortcut_warnings = (
+            self._compile_commands(
+                self._page_settings,
+                self.catalog,
+                self.presets,
+                self.personas,
+                rows=rows,
+            )
+        )
+        return rows
 
     def _save_page_settings(self) -> None:
         """Persist Page-managed sections to `settings.json` (or fallback config)."""
@@ -253,30 +289,13 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         else:
             self._config.save_config()
 
-    def _migrate_daily_limits(self) -> None:
-        """Copy the legacy session limit once, before schema normalization.
-
-        AstrBot inserts schema defaults before constructing the plugin, so a
-        missing-key fallback alone cannot recognize upgraded configurations.
-        Keep the legacy fields unchanged for rollback.
-        """
-        cfg = self._get_config_section("user_limits")
-        if self._get_bool(cfg, "daily_limits_migrated", False):
-            return
-        legacy_enabled = self._get_bool(cfg, "enable_daily_limit", False)
-        if legacy_enabled:
-            cfg["enable_group_daily_limit"] = True
-        if (
-            legacy_enabled
-            or cfg.get("group_daily_limit_count", DEFAULT_DAILY_LIMIT_COUNT)
-            == DEFAULT_DAILY_LIMIT_COUNT
-        ):
-            cfg["group_daily_limit_count"] = self._get_int(
-                cfg, "daily_limit_count", DEFAULT_DAILY_LIMIT_COUNT, min_value=1
-            )
-        cfg["daily_limits_migrated"] = True
-        self._page_settings["user_limits"] = cfg
-        self._save_page_settings()
+    def normalize_image_count(self, value: Any) -> int:
+        """Normalize requested image count using configured bounds."""
+        try:
+            count = int(value)
+        except (TypeError, ValueError):
+            count = self.generation.default_image_count
+        return max(1, min(count, self.generation.max_image_count))
 
     def _parse_usage_settings(self, cfg: dict[str, Any]) -> UsageSettings:
         """Parse user limit settings from normalized config."""
@@ -286,13 +305,6 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
                 "rate_limit_seconds",
                 DEFAULT_RATE_LIMIT_SECONDS,
                 min_value=0,
-            ),
-            enable_daily_limit=self._get_bool(cfg, "enable_daily_limit", False),
-            daily_limit_count=self._get_int(
-                cfg,
-                "daily_limit_count",
-                DEFAULT_DAILY_LIMIT_COUNT,
-                min_value=1,
             ),
             enable_group_daily_limit=self._get_bool(
                 cfg, "enable_group_daily_limit", False
@@ -385,18 +397,18 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             ),
             enable_generation_task_history=self._get_bool(
                 fallback_history_cfg,
-                "enable_generation_task_history",
+                "enabled",
                 DEFAULT_ENABLE_GENERATION_TASK_HISTORY,
             ),
             generation_task_history_limit=self._get_int(
                 fallback_history_cfg,
-                "generation_task_history_limit",
+                "limit",
                 DEFAULT_GENERATION_TASK_HISTORY_LIMIT,
                 min_value=1,
             ),
             generation_task_history_retention_days=self._get_int(
                 fallback_history_cfg,
-                "generation_task_history_retention_days",
+                "retention_days",
                 DEFAULT_GENERATION_TASK_HISTORY_RETENTION_DAYS,
                 min_value=0,
             ),
@@ -454,41 +466,49 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             ),
         )
 
-    def _parse_model_routing_settings(
-        self, cfg: dict[str, Any]
-    ) -> ModelRoutingSettings:
-        """Parse model ordering, cross-channel retry, and fallback settings."""
-        raw_fallbacks = cfg.get("model_fallbacks", [])
-        model_fallbacks: dict[str, list[str]] = {}
-        if isinstance(raw_fallbacks, dict):
-            for source, targets in raw_fallbacks.items():
-                src = str(source or "").strip()
-                target_list = self._parse_string_list(targets)
-                if src and target_list:
-                    model_fallbacks[src] = target_list
-        elif isinstance(raw_fallbacks, list):
-            for item in raw_fallbacks:
-                if not isinstance(item, str) or "=>" not in item:
-                    continue
-                src_raw, targets_raw = item.split("=>", 1)
-                src = src_raw.strip()
-                targets = [t.strip() for t in targets_raw.split(",") if t.strip()]
-                if src and targets:
-                    model_fallbacks[src] = targets
+    def parse_model_routing_settings(self, cfg: dict[str, Any]) -> ModelRoutingSettings:
+        """Parse cross-channel and cross-model failover settings."""
+        channel = cfg.get("cross_channel", {})
+        model = cfg.get("cross_model", {})
+        if not isinstance(channel, dict) or not isinstance(model, dict):
+            raise ModelConfigError("回退策略格式无效")
+        model_fallbacks = model.get("overrides", {})
+        if not isinstance(model_fallbacks, dict) or not all(
+            isinstance(k, str)
+            and k.strip()
+            and isinstance(v, list)
+            and all(isinstance(target, str) and target.strip() for target in v)
+            for k, v in model_fallbacks.items()
+        ):
+            raise ValueError("模型专属回退应为模型到候选模型列表的映射")
+        if len({k.casefold() for k in model_fallbacks}) != len(model_fallbacks):
+            raise ValueError("模型专属回退存在重复的模型键")
 
+        from ..adapters.retry import SWITCH_KINDS
+
+        default_failures = list(SWITCH_KINDS)
+        failures = channel.get("failures", default_failures)
+        model_failures = model.get("failures", default_failures)
+        for values in (failures, model_failures):
+            if not isinstance(values, list) or any(
+                v not in SWITCH_KINDS for v in values
+            ):
+                raise ValueError("未知回退错误类型")
         return ModelRoutingSettings(
+            failures=failures,
+            model_failures=model_failures,
+            max_attempts=self._get_int(cfg, "max_attempts", 0, min_value=0),
             enable_cross_channel_retry=self._get_bool(
-                cfg,
-                "enable_cross_channel_retry",
+                channel,
+                "enabled",
                 DEFAULT_ENABLE_CROSS_CHANNEL_RETRY,
             ),
             enable_fallback_models=self._get_bool(
-                cfg,
-                "enable_fallback_models",
+                model,
+                "enabled",
                 DEFAULT_ENABLE_FALLBACK_MODELS,
             ),
-            fallback_models=self._parse_string_list(cfg.get("fallback_models", [])),
-            model_order=self._parse_string_list(cfg.get("model_order", [])),
+            fallback_models=self._parse_string_list(model.get("defaults", [])),
             model_fallbacks=model_fallbacks,
         )
 
@@ -498,19 +518,6 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             cfg.get("result_info_items", list(DEFAULT_RESULT_INFO_ITEMS))
         )
         valid_items = set(ALL_RESULT_INFO_ITEMS)
-        return {item for item in selected if item in valid_items}
-
-    def _parse_prompt_body_template_match(self, cfg: dict[str, Any]) -> set[str]:
-        """Parse selected prompt-body template match kinds.
-
-        Args:
-            cfg: Prompt template config section.
-
-        Returns:
-            Selected match kinds. Empty means prompt-body matching is off.
-        """
-        selected = self._parse_string_list(cfg.get("prompt_body_template_match", []))
-        valid_items = set(ALL_PROMPT_BODY_TEMPLATE_MATCH_ITEMS)
         return {item for item in selected if item in valid_items}
 
     def _parse_safety_audit_settings(self, cfg: dict[str, Any]) -> SafetyAuditSettings:
@@ -556,15 +563,17 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
     def reload(self) -> PluginConfig:
         """Reload plugin configuration from the Page settings store."""
         if self._page_store is not None:
-            self._page_settings = self._page_store.load_or_migrate(self._config)
+            self._page_settings = self._page_store.load()
         return self.load()
 
     def _validate_config_values(self) -> None:
         """Validate Page settings and persist corrected values."""
+        if self._page_store is None and self._page_settings:
+            validate_settings(self._page_settings)
         page_changed = self._validate_page_settings(self._page_settings)
         if self._oauth_store is not None:
             page_changed |= self._oauth_store.prepare_providers(
-                self._page_settings.get("api_providers"), legacy_config=True
+                self._page_settings.get("api_providers")
             )
         if page_changed:
             self._save_page_settings()
@@ -636,8 +645,6 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
 
     def _parse_enabled_llm_tools(self, raw: Any) -> list[str]:
         """Parse enabled LLM tool names from list config."""
-        if isinstance(raw, bool):
-            return list(ALL_LLM_TOOLS) if raw else []
 
         if not isinstance(raw, list):
             logger.warning(f"{LOG} enable_llm_tool 配置格式错误，已按空列表处理")
@@ -689,11 +696,6 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             return list(default)
         return self._parse_string_list(raw)
 
-    def save_model_setting(self, model: str) -> None:
-        """Save the active global default model setting."""
-        self._page_settings.setdefault("generation", {})["model"] = model
-        self._save_page_settings()
-
     def export_full_config(self) -> dict[str, Any]:
         """Return the Page settings as a JSON-safe snapshot."""
         defaults = default_page_settings()
@@ -702,86 +704,84 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
             for key in PAGE_CONFIG_KEYS
         }
 
-    def save_full_config(self, incoming: dict[str, Any]) -> None:
-        """Save configuration edits from the Dashboard Page."""
-        next_page = self.export_full_config()
-        for key in PAGE_CONFIG_KEYS:
-            if key in incoming:
-                next_page[key] = copy.deepcopy(incoming[key])
+    def _configured_providers(self, raw, runtime, models):
+        providers = self._load_provider_configs(raw, runtime)
+        defaults = model_defaults(models)
+        for provider in providers:
+            provider.extra["_logical_defaults"] = defaults
+        return providers
 
-        for section_key, field_key in HIDDEN_PAGE_PRESERVE_PATHS:
-            existing_section = self._page_settings.get(section_key)
-            target_section = next_page[section_key]
-            if (
-                isinstance(existing_section, dict)
-                and isinstance(target_section, dict)
-                and field_key in existing_section
-                and field_key not in target_section
-            ):
-                target_section[field_key] = copy.deepcopy(existing_section[field_key])
+    def dashboard_catalog(self, providers, models):
+        from ..routing.catalog import dashboard_catalog
 
+        return dashboard_catalog(self._configured_providers(providers, {}, models))
+
+    def draft_catalog(self, providers, models=None):
+        if models is None:
+            models = self._page_settings.get("models", {})
+        return profiles(self._configured_providers(providers, {}, models))
+
+    def prepare_config(self, incoming, sessions, previous_sessions):
+        """Parse an isolated candidate without publishing it or touching the stores."""
+        from .bindings import invalid_bindings
         from .http_settings import validate_http
 
-        for item in next_page.get("api_providers", []):
-            if isinstance(item, dict):
-                validate_http(item)
-        self._validate_page_settings(next_page)
-        catalog = profiles(
-            self._load_provider_configs(next_page.get("api_providers", []), {})
-        )
-        from ..model_command import (
-            command_aliases,
-            occupied_commands,
-            template_commands,
-        )
+        current = self.export_full_config()
+        page = normalize_settings({**current, **incoming})
+        self._validate_page_settings(page)
+        for item in page["api_providers"]:
+            validate_http(item)
+        candidate = copy.copy(self)
+        candidate._page_settings = page
+        candidate._parse_settings(check_host=True)
+        invalid = invalid_bindings(page, sessions, candidate.catalog, candidate.routes)
+        if invalid:
+            invalid -= invalid_bindings(
+                current, previous_sessions, self.catalog, self.routes
+            )
+        if invalid:
+            raise ValueError(
+                "模型引用不可用，请先解除绑定："
+                + "、".join(f"{key}（{label}）" for label, key in sorted(invalid))
+            )
+        return candidate
 
-        taken = occupied_commands()
-        shortcuts = {
-            name.casefold() for p in catalog.values() for name in p["shortcut_commands"]
-        }
-        aliases = command_aliases(next_page.get("model_routing", {}), shortcuts)
-        templates = next_page.get("prompt_templates", {})
-        enabled = templates.get("shortcuts_enabled")
-        if enabled is not None and not isinstance(enabled, bool):
-            raise ValueError("模板快捷指令开关应为布尔值")
-        for key, field in (
-            ("preset_templates", "preset_name"),
-            ("personas", "persona_name"),
+    def publish_config(self, candidate):
+        """Persist first, then publish the parsed state to existing manager users."""
+        page = candidate._page_settings
+        if self._oauth_store and self._oauth_store.prepare_providers(
+            page["api_providers"]
         ):
-            seen = {}
-            for item in templates.get(key, []):
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get(field) or item.get("name") or "").strip()
-                active = item.get("shortcut_enabled") if enabled is None else enabled
-                if name in seen and (seen[name] or active):
-                    raise ValueError(f"启用快捷指令的模板名称重复：{name}")
-                seen[name] = active
-        commands = template_commands(
-            self._load_presets(
-                [], templates.get("preset_templates", []), migrated=True
-            ),
-            self._load_personas(templates.get("personas", [])),
-            shortcuts | aliases,
-            enabled,
-        )
-        conflicts = (aliases | set(commands)) & taken
-        if conflicts:
-            raise ValueError("生图指令与已有命令冲突：" + ", ".join(sorted(conflicts)))
-        for row in catalog.values():
-            for command in row["shortcut_commands"]:
-                if command.casefold() in taken:
-                    raise ValueError(f"快捷指令与已注册命令冲突: {command}")
-        if self._oauth_store is not None:
-            self._oauth_store.prepare_providers(next_page.get("api_providers"))
-
+            candidate._parse_settings(check_host=True)
         if self._page_store is not None:
-            self._page_store.data = next_page
-            self._page_store.save()
-            self._page_settings = next_page
+            self._page_store.save(page)
         else:
-            self._config.update(next_page)
-            self._save_page_settings()
+            previous = dict(self._config)
+            self._config.update(page)
+            try:
+                self._config.save_config()
+            except Exception:
+                self._config.clear()
+                self._config.update(previous)
+                raise
+            candidate._page_settings = self._config
+        for name in (
+            "_page_settings",
+            "_provider_inputs",
+            "_all_provider_configs",
+            "catalog",
+            "routes",
+            "default_choice",
+            "_plugin_config",
+            "command_index",
+            "shortcuts",
+            "shortcut_warnings",
+        ):
+            setattr(self, name, getattr(candidate, name))
+
+    def save_full_config(self, incoming: dict[str, Any], *, sessions=None) -> None:
+        candidate = self.prepare_config(incoming, sessions or {}, sessions or {})
+        self.publish_config(candidate)
 
     def template_model(self, presets, personas):
         """First bound preset wins; otherwise try the first bound persona."""
@@ -812,14 +812,21 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         """
         normalized = str(model_setting or "").strip()
         if normalized:
-            matched = self._match_adapter_config(
-                self._all_provider_configs,
-                normalized,
-                require_listed_model=require_listed_model,
-                model_order=self._plugin_config.model_routing_settings.model_order,
-            )
-            if matched is not None:
-                return matched
+            target = normalized
+            if require_listed_model or "/" not in normalized:
+                candidates = route_keys(
+                    self.catalog,
+                    normalized,
+                )
+                target = candidates[0] if candidates else ""
+            if target:
+                matched = self._match_adapter_config(
+                    self._all_provider_configs,
+                    target,
+                    require_listed_model=require_listed_model,
+                )
+                if matched is not None:
+                    return matched
         return self._plugin_config.adapter_config if fallback_to_default else None
 
     def resolve_failover_candidates(
@@ -830,7 +837,7 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
 
         Order:
         1. Same-model cross-channel candidates (when enabled), ordered by
-           `available_models` priority.
+           channel priority, then provider and model declaration order.
         2. Per-model fallback overrides if configured for `primary_model_key`,
            otherwise the global `fallback_models` chain (when enabled).
 
@@ -843,65 +850,100 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         """
         primary = str(primary_model_key or "").strip()
         routing = self._plugin_config.model_routing_settings
-        if (
-            not routing.enable_cross_channel_retry
-            and not routing.enable_fallback_models
-        ):
-            return []
+        from ..routing.catalog import fallback_plan
 
-        seen: set[str] = {primary} if primary else set()
-        candidates: list[tuple[str, str, AdapterConfig]] = []
-
-        if routing.enable_cross_channel_retry and "/" in primary:
-            _, primary_model_name = primary.split("/", 1)
-            primary_model_name = primary_model_name.strip()
-            if primary_model_name:
-                for candidate_key in self.available_models:
-                    if candidate_key in seen or "/" not in candidate_key:
-                        continue
-                    _, cand_model_name = candidate_key.split("/", 1)
-                    if cand_model_name.strip() != primary_model_name:
-                        continue
-                    cfg = self.resolve_adapter_config(
-                        candidate_key,
-                        fallback_to_default=False,
-                        require_listed_model=True,
-                    )
-                    if cfg is not None:
-                        seen.add(candidate_key)
-                        candidates.append((candidate_key, "cross_channel", cfg))
-
-        if routing.enable_fallback_models:
-            fallback_keys = (
-                routing.model_fallbacks.get(primary) or routing.fallback_models
+        candidates = []
+        for key, reason in fallback_plan(self.catalog, primary, routing):
+            cfg = self.resolve_adapter_config(
+                key, fallback_to_default=False, require_listed_model=True
             )
-            for fb_key in fallback_keys:
-                normalized = str(fb_key or "").strip()
-                if not normalized or normalized in seen:
-                    continue
-                cfg = self.resolve_adapter_config(
-                    normalized,
-                    fallback_to_default=False,
-                    require_listed_model=True,
-                )
-                if cfg is not None:
-                    seen.add(normalized)
-                    candidates.append((normalized, "fallback", cfg))
-
+            if cfg is not None:
+                candidates.append((key, reason, cfg))
         return candidates
 
     @property
     def model_routing_settings(self) -> ModelRoutingSettings:
-        """Return model ordering, cross-channel retry, and fallback settings."""
+        """Return cross-channel and cross-model failover settings."""
         return self._plugin_config.model_routing_settings
 
     @property
-    def available_models(self) -> list[str]:
-        """Return all configured selectable models in `provider/model` format."""
-        return self._build_model_choices(
-            self._all_provider_configs,
-            model_order=self._plugin_config.model_routing_settings.model_order,
+    def route_options(self):
+        return {
+            PREFIX + k: {
+                "display_name": v.get("display_name") or k,
+                "type": "route",
+                "aliases": [],
+                "enabled": True,
+            }
+            for k, v in self.routes.items()
+        }
+
+    @staticmethod
+    def _natural_sort_key(text: str):
+        norm = re.sub(r"[\s_-]+", " ", text).strip()
+        return [
+            (0, int(part)) if part.isdigit() else (1, part.casefold())
+            for part in re.split(r"(\d+)", norm)
+            if part
+        ]
+
+    @property
+    def logical_models(self) -> list[str]:
+        """Return distinct logical model IDs that have at least one enabled channel."""
+        groups: dict[str, tuple[str, str]] = {}
+        for key in self.available_models:
+            p = self.catalog[key]
+            logical_id = p["logical_id"]
+            folded = logical_id.casefold()
+            if folded not in groups:
+                groups[folded] = (
+                    logical_id,
+                    p.get("display_name") or logical_id,
+                )
+        return [
+            logical_id
+            for logical_id, _ in sorted(
+                groups.values(),
+                key=lambda item: (
+                    self._natural_sort_key(item[1]),
+                    item[0].casefold(),
+                ),
+            )
+        ]
+
+    @property
+    def choices(self):
+        routes = sorted(
+            self.route_options,
+            key=lambda k: (
+                0 if k == self.default_choice else 1,
+                (self.route_options[k].get("display_name") or k).casefold(),
+                k.casefold(),
+            ),
         )
+        return [*routes, *self.logical_models, *self.available_models]
+
+    @property
+    def available_models(self) -> list[str]:
+        """Return all configured selectable models sorted by provider then model name."""
+        ordered = self._build_model_choices(
+            self._all_provider_configs,
+        )
+        enabled = [key for key in ordered if self.catalog[key]["enabled"]]
+        provider_pos = {cfg.name: i for i, cfg in enumerate(self._all_provider_configs)}
+
+        def sort_key(key: str):
+            p = self.catalog[key]
+            provider = key.split("/", 1)[0] if "/" in key else ""
+            model_label = p.get("display_name") or p.get("logical_id") or key
+            return (
+                provider_pos.get(provider, len(provider_pos)),
+                provider.casefold(),
+                self._natural_sort_key(model_label),
+                key.casefold(),
+            )
+
+        return sorted(enabled, key=sort_key)
 
     @property
     def all_provider_configs(self) -> list[AdapterConfig]:
@@ -925,129 +967,19 @@ class ConfigManager(ConfigProviderParserMixin, ConfigTemplateStoreMixin):
         return self._plugin_config.personas
 
     @property
-    def prompt_body_template_match(self) -> set[str]:
-        """Return selected prompt-body template match kinds."""
-        return self._plugin_config.prompt_body_template_match
-
-    @property
-    def match_templates_in_prompt_body(self) -> bool:
-        """Return whether any prompt-body template matching is enabled."""
-        return bool(self._plugin_config.prompt_body_template_match)
-
-    def prompt_body_presets(self) -> dict[str, PresetTemplate]:
-        """Return presets scanned in prompt body, or empty when disabled."""
-        selected = self._plugin_config.prompt_body_template_match
-        if PROMPT_BODY_MATCH_PRESET not in selected:
-            return {}
-        return self._plugin_config.presets
-
-    def prompt_body_personas(self) -> dict[str, PersonaTemplate]:
-        """Return personas scanned in prompt body, or empty when disabled."""
-        selected = self._plugin_config.prompt_body_template_match
-        if PROMPT_BODY_MATCH_PERSONA not in selected:
-            return {}
-        return self._plugin_config.personas
+    def agent_delivery(self) -> bool:
+        return self._page_settings["generation"].get("agent_delivery", True) is True
 
     def is_llm_tool_enabled(self, tool_name: str) -> bool:
         """Return whether an LLM tool is enabled."""
         return tool_name in self._plugin_config.enabled_llm_tools
 
     @property
-    def default_aspect_ratio(self) -> str:
-        """Return the default aspect ratio."""
-        return self._plugin_config.generation_settings.default_aspect_ratio
-
-    @property
-    def default_resolution(self) -> str:
-        """Return the default resolution."""
-        return self._plugin_config.generation_settings.default_resolution
-
-    @property
-    def default_image_count(self) -> int:
-        """Return the default image count per request."""
-        return min(
-            self._plugin_config.generation_settings.default_image_count,
-            self.max_image_count,
-        )
-
-    @property
-    def max_image_count(self) -> int:
-        """Return the maximum image count per request."""
-        return self._plugin_config.generation_settings.max_image_count
-
-    @property
-    def max_images_per_message(self) -> int:
-        """Return the maximum number of images sent per message."""
-        return self._plugin_config.generation_settings.max_images_per_message
-
-    @property
-    def max_concurrent_tasks(self) -> int:
-        """Return the maximum concurrent adapter requests."""
-        return self._plugin_config.generation_settings.max_concurrent_tasks
-
-    @property
-    def max_running_generation_tasks(self) -> int:
-        """Return the maximum number of concurrently running generation tasks."""
-        return self._plugin_config.generation_settings.max_running_generation_tasks
-
-    @property
-    def max_queued_generation_tasks(self) -> int:
-        """Return the maximum number of queued generation tasks."""
-        return self._plugin_config.generation_settings.max_queued_generation_tasks
-
-    @property
-    def enable_generation_task_history(self) -> bool:
-        """Return whether generation task history persistence is enabled."""
-        return self._plugin_config.generation_settings.enable_generation_task_history
-
-    @property
-    def generation_task_history_limit(self) -> int:
-        """Return the generation task history item limit."""
-        return self._plugin_config.generation_settings.generation_task_history_limit
-
-    @property
-    def generation_task_history_retention_days(self) -> int:
-        """Return generation task history retention days."""
-        return self._plugin_config.generation_settings.generation_task_history_retention_days
-
-    @property
-    def persist_generated_images(self) -> bool:
-        """Return whether generated images are persisted in the plugin data dir."""
-        return self._plugin_config.generation_settings.persist_generated_images
-
-    @property
-    def persisted_image_limit(self) -> int:
-        """Return the persisted image count limit; 0 means unlimited."""
-        return self._plugin_config.generation_settings.persisted_image_limit
-
-    @property
-    def resume_tasks_on_reload(self) -> bool:
-        """Return whether unfinished tasks should resume after plugin reload."""
-        return self._plugin_config.generation_settings.resume_tasks_on_reload
-
-    @property
-    def resume_task_max_age_minutes(self) -> int:
-        """Return max age in minutes for resuming tasks; 0 disables expiry."""
-        return self._plugin_config.generation_settings.resume_task_max_age_minutes
-
-    @property
-    def result_info_items(self) -> set[str]:
-        """Return result metadata items shown after successful generation."""
-        return self._plugin_config.generation_settings.result_info_items
+    def generation(self) -> GenerationSettings:
+        return self._plugin_config.generation_settings
 
     def should_show_result_info(self, item: str) -> bool:
-        """Return whether one result metadata item is enabled."""
-        return item in self.result_info_items
-
-    @property
-    def start_task_message_template(self) -> str:
-        """Return the start-task message template."""
-        return self._plugin_config.generation_settings.start_task_message_template
-
-    @property
-    def show_user_error_details(self) -> bool:
-        """Return whether detailed user-facing errors are enabled."""
-        return self._plugin_config.generation_settings.show_user_error_details
+        return item in self.generation.result_info_items
 
     @property
     def usage_settings(self) -> UsageSettings:

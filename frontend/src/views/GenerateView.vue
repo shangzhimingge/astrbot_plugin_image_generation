@@ -3,7 +3,6 @@
     <section class="stat-card panel-card generate-form-panel">
       <div class="card-head">
         <div>
-          <div class="eyebrow-label">{{ t("form.eyebrow", "Create") }}</div>
           <h2 class="section-title">{{ t("form.title", "创建生图任务") }}</h2>
         </div>
         <v-btn
@@ -21,7 +20,7 @@
 
       <div class="form-stack">
         <ConfigField :label="t('form.prompt', '提示词')">
-          <v-textarea
+          <FormField kind="textarea"
             v-model="form.prompt"
             :placeholder="t('form.promptPlaceholder', '描述你想生成的画面，也可以只选择预设或人设。')"
             rows="6"
@@ -31,25 +30,19 @@
           />
         </ConfigField>
 
+        <v-switch v-model="form.gif" label="生成 GIF 动图" hide-details />
         <div class="params-grid">
           <ConfigField
-            :label="t('form.model', '模型')"
+            label=""
             :description="modelHint"
             class="params-grid__model"
           >
-            <v-select
-              v-model="form.model"
-              :items="modelOptions"
-              placeholder="选择生图模型"
-              variant="outlined"
-              density="comfortable"
-              prepend-inner-icon="$image"
-              hide-details
-            />
+            <ModelSelector v-model="form.model" :options="modelOptions" 
+              :placeholder="'跟随模板或默认模型 · '+inheritedModel" label="生成模型" />
           </ConfigField>
 
           <ConfigField :label="t('form.imageCount', '生成数量')">
-            <v-text-field
+            <FormField kind="text-field"
               v-model.number="form.imageCount"
               type="number"
               :min="1"
@@ -64,7 +57,7 @@
             :label="t('form.aspectRatio', '宽高比')"
             :disabled="!supportsAspectRatio"
           >
-            <v-select
+            <FormField kind="select"
               v-model="form.aspectRatio"
               :items="aspectRatioOptions"
               :disabled="!supportsAspectRatio"
@@ -78,7 +71,7 @@
             :label="t('form.resolution', '分辨率')"
             :disabled="!supportsResolution"
           >
-            <v-select
+            <FormField kind="select"
               v-model="form.resolution"
               :items="resolutionOptions"
               :disabled="!supportsResolution"
@@ -334,6 +327,7 @@
 </template>
 
 <script setup>
+import ModelSelector from "../components/common/ModelSelector.vue";
 import {
   computed,
   inject,
@@ -358,6 +352,7 @@ import { previewKey, usePreview } from "../usePreview";
 import ImageLightbox from "../components/ImageLightbox.vue";
 
 const props = defineProps({
+  initialTemplate: Object,
   pluginState: { type: Object, default: null },
   refreshKey: { type: Number, default: 0 },
 });
@@ -368,14 +363,15 @@ const { cache, loadPreview } = usePreview();
 
 const form = reactive({
   prompt: "",
+  gif: false,
   model: "",
   imageCount: 1,
   aspectRatio: "",
   resolution: "",
 });
 
-const selectedPresets = ref([]);
-const selectedPersonas = ref([]);
+const selectedPresets = ref(props.initialTemplate?.kind === "preset" ? [props.initialTemplate.name] : []);
+const selectedPersonas = ref(props.initialTemplate?.kind === "persona" ? [props.initialTemplate.name] : []);
 const pendingFiles = ref([]);
 const uploads = ref([]);
 const uploading = ref(false);
@@ -394,23 +390,55 @@ let formInitialized = false;
 
 const presets = computed(() => props.pluginState?.presets || []);
 const personas = computed(() => props.pluginState?.personas || []);
-const maxImageCount = computed(() => props.pluginState?.max_image_count || 8);
+const maxImageCount = computed(() => props.pluginState?.max_image_count || 10);
+
 // Capability flags follow the model picked in the form; the active model only
 // acts as the fallback while the model list is unavailable.
 const inheritedModel = computed(() => {
-  for (const [names, items] of [[selectedPresets.value, presets.value], [selectedPersonas.value, personas.value]]) {
+  for (const [names, items] of [
+    [selectedPresets.value, presets.value],
+    [selectedPersonas.value, personas.value],
+  ]) {
     for (const name of names) {
-      const bound = items.find(item => item.name === name)?.model;
+      const bound = items.find((item) => item.name === name)?.model;
       if (bound) return bound;
     }
   }
   return props.pluginState?.current_model || "";
 });
-const selectedModelCapabilities = computed(
-  () =>
-    (props.pluginState?.model_capabilities || {})[form.model || inheritedModel.value] ||
-    props.pluginState,
-);
+
+const inheritedModelLabel = computed(() => {
+  const key = inheritedModel.value;
+  if (!key) return "未配置";
+  const state = props.pluginState || {};
+  return (
+    state.routes?.[key]?.display_name ||
+    state.model_names?.[key] ||
+    key
+  );
+});
+
+const selectedModelCapabilities = computed(() => {
+  const key = form.model || inheritedModel.value;
+  const state = props.pluginState || {};
+  const caps = state.model_capabilities || {};
+  if (caps[key]) return caps[key];
+  const matches = Object.entries(state.model_channels || {})
+    .filter(
+      ([, id]) =>
+        id.toLowerCase() === key.toLowerCase() || Boolean(state.routes?.[key]),
+    )
+    .map(([channel]) => caps[channel])
+    .filter(Boolean);
+  if (!matches.length) return state;
+  return Object.fromEntries(
+    Object.keys(matches[0]).map((field) => [
+      field,
+      matches.some((c) => c[field]),
+    ]),
+  );
+});
+
 const supportsAspectRatio = computed(
   () => selectedModelCapabilities.value?.supports_aspect_ratio !== false,
 );
@@ -421,14 +449,48 @@ const supportsImageToImage = computed(
   () => selectedModelCapabilities.value?.supports_image_to_image !== false,
 );
 
-const modelOptions = computed(() => [
-  { title: "跟随模板或默认模型：" + inheritedModel.value, value: "" },
-  ...(props.pluginState?.available_models || []).map((model) => ({
-    title: model,
-    value: model,
-  })),
-]);
-
+const modelOptions = computed(() => {
+  const state = props.pluginState || {};
+  const channels =
+    state.model_channels ||
+    Object.fromEntries((state.available_models || []).map((key) => [key, ""]));
+  const groups = new Map();
+  for (const [channel, id] of Object.entries(channels)) {
+    if (id && !groups.has(id.toLowerCase())) {
+      groups.set(id.toLowerCase(), { id, sample: channel });
+    }
+  }
+  const routes = Object.entries(state.routes || {}).map(([value, r]) => ({
+    value,
+    title: r.display_name || value.slice(7),
+    subtitle: "自动路由 · " + value.slice(7),
+    group: "route",
+    route: true,
+  }));
+  const logical = [...groups.values()].map(({ id, sample }) => ({
+    title: state.model_names?.[sample] || id,
+    value: id,
+    subtitle: "按优先级选择供应商",
+    group: "logical",
+  }));
+  const exact = Object.keys(channels).map((key) => ({
+    title: state.model_names?.[key]
+      ? key.split("/")[0] + " / " + state.model_names[key]
+      : key,
+    value: key,
+    subtitle: "指定供应商",
+    group: "exact",
+  }));
+  return [
+    {
+      title: "跟随模板或默认模型 · " + inheritedModelLabel.value,
+      value: "",
+    },
+    ...routes,
+    ...logical,
+    ...exact,
+  ];
+});
 const modelHint = computed(() =>
   modelOptions.value.length ? "" : t("form.noModels", "使用当前配置模型"),
 );
@@ -526,6 +588,7 @@ async function submit() {
   try {
     const result = await apiPost("page/generate", {
       prompt: form.prompt.trim(),
+      gif: form.gif,
       model: form.model || "",
       image_count: form.imageCount || 1,
       aspect_ratio: form.aspectRatio || undefined,
@@ -547,6 +610,7 @@ async function submit() {
     }
     notify(t("message.taskSubmitted", "任务已提交"));
     form.prompt = "";
+    form.gif = false;
     releaseUploadPreviews(uploads.value);
     uploads.value = [];
     selectedPresets.value = [];
@@ -741,14 +805,6 @@ onBeforeUnmount(() => {
   padding-right: 6px;
 }
 
-.eyebrow-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--stats-subtle);
-  margin-bottom: 2px;
-}
 
 .form-stack {
   display: flex;

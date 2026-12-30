@@ -5,14 +5,17 @@ import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from astrbot.api import logger
 
 from ..shared.constants import TASK_ERROR_MAX_CHARS, TASK_ITEM_ERROR_MAX_CHARS
 from ..shared.logging import log_prefix, safe_log_error_body, safe_log_text
 from .models import (
+    DeliveryReceipt,
+    GenerationAttempt,
+    GenerationTask,
     GenerationTaskItem,
-    GenerationTaskRecord,
     GenerationTaskStatus,
     coerce_generation_item_status,
 )
@@ -31,15 +34,36 @@ class GenerationTaskStore:
         """
         self._persistence_file = Path(persistence_file) if persistence_file else None
 
+        self._snapshot_id = None
+        self._pending_ids: set[str] = set()
+        self._snapshot_ids: set[str] = set()
+
+    @property
+    def _pending_file(self) -> Path:
+        assert self._persistence_file
+        return self._persistence_file.with_name(
+            self._persistence_file.name + ".pending"
+        )
+
+    def _clear_pending(self):
+        self._pending_ids.clear()
+        try:
+            self._pending_file.unlink(missing_ok=True)
+        except OSError:
+            # The next snapshot has a fresh ID. An obsolete overlay cannot reappear.
+            logger.warning("%s 无法清理旧任务增量文件", LOG, exc_info=True)
+
     def clear(self) -> None:
         """Remove a recovery file after its records have been saved or settled."""
         if self._persistence_file:
             try:
                 self._persistence_file.unlink(missing_ok=True)
+                self._snapshot_id = None
+                self._clear_pending()
             except OSError:
                 logger.warning("%s 清理生图额度恢复文件失败", LOG, exc_info=True)
 
-    def load(self) -> list[GenerationTaskRecord]:
+    def load(self) -> list[GenerationTask]:
         """Load persisted generation task history from disk.
 
         Returns:
@@ -47,72 +71,100 @@ class GenerationTaskStore:
         """
         if not self._persistence_file:
             return []
+        self._snapshot_id = None
+        self._pending_ids.clear()
         persistence_file = self._persistence_file
         if not persistence_file.exists():
             return []
 
-        try:
-            with persistence_file.open(encoding="utf-8") as f:
-                payload = json.load(f)
-        except Exception as exc:
-            logger.error(f"{LOG} 加载生图任务历史失败: {exc}", exc_info=True)
-            corrupt_path = persistence_file.with_name(
-                f"{persistence_file.name}.{datetime.now().strftime('%Y%m%d%H%M%S')}.corrupt"
-            )
-            try:
-                os.replace(persistence_file, corrupt_path)
-            except Exception as rename_exc:
-                logger.error(
-                    f"{LOG} 保留损坏生图任务历史失败: {rename_exc}",
-                    exc_info=True,
-                )
-            return []
-
-        raw_tasks = payload.get("tasks", []) if isinstance(payload, dict) else []
-        if isinstance(raw_tasks, dict):
-            raw_tasks = list(raw_tasks.values())
-        if not isinstance(raw_tasks, list):
-            raw_tasks = []
-
-        records: list[GenerationTaskRecord] = []
+        payload = json.loads(persistence_file.read_text(encoding="utf-8-sig"))
+        if payload.get("schema_version") != 1:
+            raise ValueError("任务快照需要迁移或版本过高")
+        raw_tasks = payload["tasks"]
+        records: list[GenerationTask] = []
         for raw_record in raw_tasks:
             if not isinstance(raw_record, dict):
                 continue
             record = self.record_from_dict(raw_record)
             if record:
                 records.append(record)
+        self._snapshot_id = (
+            payload.get("snapshot_id") if isinstance(payload, dict) else None
+        )
+        self._snapshot_ids = {r.task_id for r in records}
+        if self._snapshot_id and self._pending_file.exists():
+            # Do not resume from stale state if the latest delivery or billing
+            # checkpoint cannot be read. Keep both files for recovery.
+            with self._pending_file.open(encoding="utf-8") as handle:
+                pending = json.load(handle)
+            if pending.get("schema_version") != 1:
+                raise ValueError("任务增量版本不受支持")
+            if pending["snapshot_id"] == self._snapshot_id:
+                merged = {r.task_id: r for r in records}
+                for raw in pending["tasks"]:
+                    changed = self.record_from_dict(raw)
+                    if not changed or changed.task_id not in merged:
+                        raise ValueError("任务增量记录无效，请检查历史文件")
+                    merged[changed.task_id] = changed
+                    self._pending_ids.add(changed.task_id)
+                return list(merged.values())
         return records
 
-    def save(self, records: list[GenerationTaskRecord]) -> None:
-        """Persist generation task metadata to disk.
-
-        Args:
-            records: Task records to persist.
-        """
+    def checkpoint(
+        self, record: GenerationTask, records: dict[str, GenerationTask]
+    ) -> None:
+        """Update an existing task. Insertions and removals always use save()."""
         if not self._persistence_file:
             return
+        ids = self._pending_ids | {record.task_id}
+        if (
+            not self._snapshot_id
+            or len(ids) > 32
+            or not ids.issubset(self._snapshot_ids)
+            or not all(key in records for key in ids)
+            or not self._persistence_file.exists()
+        ):
+            self.save(list(records.values()))
+            return
+        self._write(
+            self._pending_file, self._snapshot_id, [records[key] for key in ids]
+        )
+        self._pending_ids = ids
+
+    def save(self, records: list[GenerationTask]) -> None:
+        """Replace the full snapshot before invalidating previous checkpoints."""
+        if not self._persistence_file:
+            return
+        snapshot_id = uuid4().hex
+        self._write(self._persistence_file, snapshot_id, records)
+        self._snapshot_id = snapshot_id
+        self._snapshot_ids = {r.task_id for r in records}
+        self._clear_pending()
+
+    def _write(self, target_file, snapshot_id, records):
         payload = {
-            "version": 1,
+            "schema_version": 1,
+            "snapshot_id": snapshot_id,
             "updated_at": datetime.now().isoformat(),
             "tasks": [self.record_to_dict(record) for record in records],
         }
-        target_file = self._persistence_file
         temp_file = target_file.with_name(f"{target_file.name}.tmp")
         try:
             target_file.parent.mkdir(parents=True, exist_ok=True)
-            with temp_file.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+            temp_file.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
             os.replace(temp_file, target_file)
-        except Exception as exc:
-            logger.error(f"{LOG} 保存生图任务历史失败: {exc}", exc_info=True)
+        except Exception:
+            logger.exception(f"{LOG} 保存生图任务历史失败")
             try:
-                if temp_file.exists():
-                    temp_file.unlink()
-            except Exception:
-                pass
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(f"{LOG} 清理任务历史临时文件失败")
             raise
 
-    def record_to_dict(self, record: GenerationTaskRecord) -> dict[str, Any]:
+    def record_to_dict(self, record: GenerationTask) -> dict[str, Any]:
         """Convert a generation task record to JSON-safe metadata.
 
         Args:
@@ -128,6 +180,7 @@ class GenerationTaskStore:
             "conversation_id": record.conversation_id,
             "prompt_summary": record.prompt_summary,
             "prompt": record.prompt or "",
+            "user_prompt": record.user_prompt or "",
             "reference_image_count": record.reference_image_count,
             "requested_count": record.requested_count,
             "result_count": record.result_count,
@@ -136,19 +189,35 @@ class GenerationTaskStore:
             "model": record.model,
             "native_size": record.native_size,
             "model_locked": record.model_locked,
+            "route_scope": record.route_scope,
+            "route_id": record.route_id,
+            "route_path": list(record.route_path),
+            "requested_pixels": record.requested_pixels,
+            "strict_edit": record.strict_edit,
             "remote_jobs": record.remote_jobs,
             "preset": record.preset,
             "preset_label": record.preset_label,
             "status": record.status.value,
             "message": record.message,
             "error": record.error,
+            "error_code": record.error_code,
+            "error_retryable": record.error_retryable,
+            "billing_status": record.billing_status,
             "created_at": self._datetime_to_str(record.created_at),
             "started_at": self._datetime_to_str(record.started_at),
             "finished_at": self._datetime_to_str(record.finished_at),
-            "result_paths": list(record.result_paths),
+            "pending_paths": list(record.pending_paths) if record.is_active else [],
+            "delivery_receipts": [
+                vars(receipt).copy() for receipt in record.delivery_receipts
+            ],
+            "sending_paths": list(record.sending_paths),
+            "used_models": list(record.used_models),
+            "result_paths": [a.path for a in record.artifacts],
             "delivered": record.delivered,
             "delivered_at": self._datetime_to_str(record.delivered_at),
             "delivered_paths": list(record.delivered_paths),
+            "failure_notification_sent": record.failure_notification_sent,
+            "failure_notification_status": record.failure_notification_status,
             "current_index": record.current_index,
             "retry_attempt": record.retry_attempt,
             "max_retry_attempts": record.max_retry_attempts,
@@ -167,6 +236,7 @@ class GenerationTaskStore:
             "quota_date": record.quota_date,
             "is_usage_limit_admin": record.is_usage_limit_admin,
             "quota_released": record.quota_released,
+            "quota_state_unknown": record.quota_state_unknown,
             "quota_settled": record.quota_settled,
             "auto_send": record.auto_send,
             "gif_requested": record.gif_requested,
@@ -185,9 +255,12 @@ class GenerationTaskStore:
         """
         return {
             "index": item.index,
+            "attempts": [vars(a).copy() for a in item.attempts],
             "status": item.status.value,
             "result_count": item.result_count,
             "error": item.error,
+            "error_code": item.error_code,
+            "retryable": item.retryable,
             "retry_attempts": item.retry_attempts,
             "max_retry_attempts": item.max_retry_attempts,
         }
@@ -195,7 +268,7 @@ class GenerationTaskStore:
     def record_from_dict(
         self,
         raw_record: dict[str, Any],
-    ) -> GenerationTaskRecord | None:
+    ) -> GenerationTask | None:
         """Restore one generation task record from persisted metadata.
 
         Args:
@@ -213,13 +286,30 @@ class GenerationTaskStore:
         except ValueError:
             status = GenerationTaskStatus.FAILED
 
-        return GenerationTaskRecord(
+        raw_failure_sent = raw_record.get("failure_notification_sent")
+        legacy_delivered = bool(raw_record.get("delivered", False))
+        if isinstance(raw_failure_sent, bool):
+            failure_notification_sent = raw_failure_sent
+        else:
+            failure_notification_sent = (
+                status == GenerationTaskStatus.FAILED and legacy_delivered
+            )
+        failure_notification_status = str(
+            raw_record.get("failure_notification_status") or ""
+        ).strip()
+        if not failure_notification_status and failure_notification_sent:
+            failure_notification_status = "sent"
+        raw_retryable = raw_record.get("error_retryable")
+        error_retryable = raw_retryable if isinstance(raw_retryable, bool) else None
+
+        return GenerationTask(
             task_id=task_id,
             source=str(raw_record.get("source") or "历史记录"),
             unified_msg_origin=str(raw_record.get("unified_msg_origin") or ""),
             conversation_id=str(raw_record.get("conversation_id") or "").strip(),
             prompt_summary=safe_log_text(raw_record.get("prompt_summary") or "", 80),
             prompt=str(raw_record.get("prompt") or ""),
+            user_prompt=str(raw_record.get("user_prompt") or ""),
             reference_image_count=self._safe_int(
                 raw_record.get("reference_image_count"),
                 0,
@@ -231,6 +321,14 @@ class GenerationTaskStore:
             remote_jobs=raw_record.get("remote_jobs") or {},
             native_size=str(raw_record.get("native_size") or ""),
             model_locked=bool(raw_record.get("model_locked")),
+            route_scope=str(
+                raw_record.get("route_scope")
+                or ("pinned" if raw_record.get("model_locked") else "configured")
+            ),
+            route_id=str(raw_record.get("route_id") or ""),
+            route_path=tuple(self._safe_str_list(raw_record.get("route_path"))),
+            requested_pixels=str(raw_record.get("requested_pixels") or ""),
+            strict_edit=bool(raw_record.get("strict_edit")),
             model=str(raw_record.get("model") or ""),
             preset=(
                 str(raw_record.get("preset")) if raw_record.get("preset") else None
@@ -249,11 +347,39 @@ class GenerationTaskStore:
                 TASK_ERROR_MAX_CHARS,
                 field_limit=TASK_ERROR_MAX_CHARS,
             ),
+            error_code=str(raw_record.get("error_code") or "").strip(),
+            error_retryable=error_retryable,
+            billing_status=str(raw_record.get("billing_status") or "").strip(),
             result_count=self._safe_int(raw_record.get("result_count"), 0, 0),
-            result_paths=self._safe_str_list(raw_record.get("result_paths")),
-            delivered=bool(raw_record.get("delivered", False)),
+            result_paths=self._safe_str_list(raw_record.get("result_paths"))
+            if status == GenerationTaskStatus.SUCCEEDED
+            else [],
+            pending_paths=self._safe_str_list(raw_record.get("pending_paths"))
+            if status
+            in {
+                GenerationTaskStatus.RUNNING,
+                GenerationTaskStatus.QUEUED,
+                GenerationTaskStatus.CANCELLING,
+            }
+            else [],
+            delivery_receipts=[
+                DeliveryReceipt(
+                    self._safe_str_list(r.get("paths")),
+                    str(r.get("state", "unknown")),
+                    str(r.get("at", "")),
+                )
+                for r in raw_record.get("delivery_receipts") or []
+                if isinstance(r, dict)
+            ],
+            sending_paths=self._safe_str_list(raw_record.get("sending_paths")),
+            used_models=self._safe_str_list(raw_record.get("used_models")),
+            delivered=legacy_delivered,
             delivered_at=self._str_to_datetime(raw_record.get("delivered_at")),
-            delivered_paths=self._safe_str_list(raw_record.get("delivered_paths")),
+            delivered_paths=self._safe_str_list(raw_record.get("delivered_paths"))
+            if status == GenerationTaskStatus.SUCCEEDED
+            else [],
+            failure_notification_sent=failure_notification_sent,
+            failure_notification_status=failure_notification_status,
             current_index=self._safe_int(raw_record.get("current_index"), 0, 0),
             retry_attempt=self._safe_int(raw_record.get("retry_attempt"), 0, 0),
             max_retry_attempts=self._safe_int(
@@ -284,6 +410,7 @@ class GenerationTaskStore:
             quota_date=str(raw_record.get("quota_date") or "").strip(),
             is_usage_limit_admin=bool(raw_record.get("is_usage_limit_admin", False)),
             quota_released=bool(raw_record.get("quota_released", False)),
+            quota_state_unknown=bool(raw_record.get("quota_state_unknown")),
             quota_settled=bool(raw_record.get("quota_settled", False)),
             auto_send=bool(raw_record.get("auto_send", True)),
             gif_requested=bool(raw_record.get("gif_requested", False)),
@@ -302,25 +429,17 @@ class GenerationTaskStore:
         raw_items: Any,
         requested_count: int,
     ) -> dict[int, GenerationTaskItem]:
-        """Restore sub-request items from list or legacy dict forms.
+        """Restore sub-request items from a list.
 
         Args:
-            raw_items: Raw persisted item list or legacy dictionary.
+            raw_items: Raw persisted item list.
             requested_count: Requested sub-request count used to fill missing items.
 
         Returns:
             Mapping from sub-request index to restored item metadata.
         """
         items: dict[int, GenerationTaskItem] = {}
-        iterable: list[Any]
-        if isinstance(raw_items, dict):
-            iterable = list(raw_items.values())
-        elif isinstance(raw_items, list):
-            iterable = raw_items
-        else:
-            iterable = []
-
-        for raw_item in iterable:
+        for raw_item in raw_items or []:
             if not isinstance(raw_item, dict):
                 continue
             index = self._safe_int(raw_item.get("index"), 0, 1)
@@ -328,12 +447,29 @@ class GenerationTaskStore:
                 continue
             items[index] = GenerationTaskItem(
                 index=index,
+                attempts=[
+                    GenerationAttempt(
+                        str(a.get("model", "")),
+                        str(a.get("native_size", "")),
+                        "interrupted"
+                        if a.get("state") == "running"
+                        else str(a.get("state", "unknown")),
+                    )
+                    for a in raw_item.get("attempts") or []
+                    if isinstance(a, dict)
+                ],
                 status=coerce_generation_item_status(raw_item.get("status")),
                 result_count=self._safe_int(raw_item.get("result_count"), 0, 0),
                 error=safe_log_error_body(
                     raw_item.get("error") or "",
                     TASK_ITEM_ERROR_MAX_CHARS,
                     field_limit=TASK_ITEM_ERROR_MAX_CHARS,
+                ),
+                error_code=str(raw_item.get("error_code") or "").strip(),
+                retryable=(
+                    raw_item.get("retryable")
+                    if isinstance(raw_item.get("retryable"), bool)
+                    else None
                 ),
                 retry_attempts=self._safe_int(raw_item.get("retry_attempts"), 0, 0),
                 max_retry_attempts=self._safe_int(

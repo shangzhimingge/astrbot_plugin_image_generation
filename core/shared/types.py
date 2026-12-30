@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import enum
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,7 +65,7 @@ class ImageData:
 
 
 @dataclass
-class GenerationRequest:
+class AdapterRequest:
     """User image generation request."""
 
     prompt: str
@@ -76,17 +75,8 @@ class GenerationRequest:
     task_id: str | None = None
     batch_index: int = 1
     batch_count: int = 1
-    retry_status_callback: Callable[[int, int], None] | None = field(
-        default=None,
-        repr=False,
-        compare=False,
-    )
     gif_requested: bool = False
     native_size: str = ""
-    remote: dict = field(default_factory=dict, repr=False)
-    checkpoint: Callable[[], None] | None = field(default=None, repr=False)
-    preserving: Callable[[], bool] | None = field(default=None, repr=False)
-    dispatch: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -97,3 +87,11 @@ class GenerationResult:
     error: str | None = None
     auxiliary_images: list[bytes] = field(default_factory=list)
     stop_failover: bool = False
+    error_code: str = ""
+    retryable: bool | None = None
+    http_status: int | None = None
+
+    @classmethod
+    def terminal(cls, message: str, code: str = "accepted") -> "GenerationResult":
+        """No further submission when an upstream job exists or may exist."""
+        return cls(error=message, error_code=code, retryable=False, stop_failover=True)

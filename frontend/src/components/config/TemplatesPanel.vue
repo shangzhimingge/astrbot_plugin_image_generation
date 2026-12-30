@@ -1,89 +1,11 @@
 <template>
   <div class="cfg-stack">
-    <section class="stat-card panel-card">
-      <v-switch :model-value="shortcutsEnabled" color="primary" hide-details
-        label="启用预设与人设快捷指令"
-        @update:model-value="value => emit('update:modelValue', { ...props.modelValue, shortcuts_enabled: value })" />
-      <p class="section-subtitle">
-        {{ legacyMixed ? "当前仅部分模板沿用旧设置。切换后统一控制所有模板。" : "开启后可直接发送 /模板名 或自定义指令。关闭保留别名，不影响模型快捷指令。" }}
-      </p>
-    </section>
-    <!-- Prompt Body Matching Card -->
-    <section class="stat-card panel-card">
-      <div class="card-head compact mb-0">
-        <div>
-          <div class="eyebrow-label">Matching</div>
-          <h2 class="section-title">
-            {{ t("config.templates.matchTitle", "提示词正文匹配") }}
-          </h2>
-          <p class="section-subtitle">
-            {{
-              t(
-                "config.templates.matchHint",
-                "默认仅在提示词开头连续匹配预设/人设名称；开启后会额外扫描正文中的名称。",
-              )
-            }}
-          </p>
-        </div>
-        <div class="match-pills">
-          <button
-            v-for="opt in ['预设', '人设']"
-            :key="opt"
-            type="button"
-            class="toggle-pill"
-            :class="{ 'toggle-pill--active': promptBodyMatch.includes(opt) }"
-            @click="toggleBodyMatch(opt)"
-          >
-            <v-icon
-              :icon="promptBodyMatch.includes(opt) ? '$check' : '$plus'"
-              size="16"
-            />
-            <span>匹配{{ opt }}</span>
-          </button>
-        </div>
-      </div>
-    </section>
-
+    <v-progress-linear v-if="busy" indeterminate color="primary" />
     <!-- Tabbed Preset & Persona Manager (Paginated + Search + Batch) -->
     <section class="stat-card panel-card">
       <div class="card-head">
         <div>
-          <div class="eyebrow-label">Templates</div>
-          <div class="tpl-tab-row">
-            <div class="range-switch" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                class="range-chip"
-                :class="{ active: activeKind === 'preset' }"
-                @click="switchKind('preset')"
-              >
-                预设模板 ({{ presetList.length }})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="range-chip"
-                :class="{ active: activeKind === 'persona' }"
-                @click="switchKind('persona')"
-              >
-                人设模板 ({{ personaList.length }})
-              </button>
-            </div>
-          </div>
-          <p class="section-subtitle">
-            {{
-              activeKind === "preset"
-                ? t(
-                    "config.templates.presetsHint",
-                    "可复用的风格/画风预设，支持预设提示词、默认比例/分辨率和参考图。",
-                  )
-                : t(
-                    "config.templates.personasHint",
-                    "配置固定人物外观描述与角色参考图，方便自拍、头像或角色出镜场景直接调用。",
-                  )
-            }}
-          </p>
+          <h2 class="section-title">{{ activeKind === "preset" ? "预设" : "人设" }} · {{ activeKind === "preset" ? presetList.length : personaList.length }}</h2>
         </div>
 
         <v-btn
@@ -103,7 +25,7 @@
 
       <!-- Search + Filter + Page Size Toolbar -->
       <div class="tpl-toolbar">
-        <v-text-field
+        <FormField kind="text-field"
           v-model="keyword"
           :placeholder="
             activeKind === 'preset'
@@ -132,7 +54,7 @@
             </button>
           </div>
 
-          <v-select
+          <FormField kind="select"
             v-model="pageSize"
             :items="PAGE_SIZE_OPTIONS"
             item-title="title"
@@ -192,7 +114,7 @@
         <template v-if="activeKind === 'preset'">
           <div class="batch-bar__group">
             <span class="batch-bar__label">批量尺寸覆盖</span>
-            <v-select
+            <FormField kind="select"
               v-model="batchAspectRatio"
               :items="batchAspectRatioItems"
               item-title="title"
@@ -202,7 +124,7 @@
               hide-details
               class="batch-bar__select"
             />
-            <v-select
+            <FormField kind="select"
               v-model="batchResolution"
               :items="batchResolutionItems"
               item-title="title"
@@ -241,15 +163,8 @@
       </div>
 
       <!-- Empty State -->
-      <div v-if="!pagedItems.length" class="empty-state centered">
-        {{
-          currentList.length
-            ? "没有符合搜索条件的模板"
-            : activeKind === "preset"
-              ? t("config.templates.noPresets", "暂无预设模板")
-              : t("config.templates.noPersonas", "暂无人设模板")
-        }}
-      </div>
+      <EmptyState v-if="!pagedItems.length" :filtered="!!currentList.length"
+        :text="activeKind==='preset'?'暂无预设模板':'暂无人设模板'" />
 
       <!-- Paginated Template Grid -->
       <div v-else class="tpl-grid">
@@ -286,14 +201,7 @@
                 title="复制"
                 @click="duplicateItem(activeKind, entry.index)"
               />
-              <v-btn
-                icon="$delete"
-                size="x-small"
-                variant="text"
-                color="error"
-                title="删除"
-                @click="removeItem(activeKind, entry.index)"
-              />
+              <DeleteButton label="删除" @remove="removeItem(entry.index)" />
             </div>
           </div>
 
@@ -321,10 +229,21 @@
                   {{ entry.imageCount ? entry.imageCount + " 张参考图" : "有参考图" }}
                 </span>
               </div>
-              <div v-if="entry.commands" class="text-primary text-body-2" style="overflow-wrap:anywhere">{{entry.commands}}</div>
+              <div
+                v-if="entry.model"
+                class="text-body-2 text-truncate"
+                :title="modelLabel(config, entry.model)"
+              >
+                <span v-if="!hasModel(entry.model)" class="text-warning"
+                  >模型不可用 · </span
+                >{{ modelLabel(config, entry.model) }}
+              </div>
               <div class="tpl-card__prompt prompt-clamp" :title="entry.prompt">
                 {{ entry.prompt || (entry.image ? "（仅参考图）" : "（无提示词）") }}
               </div>
+              <v-btn class="mt-2" variant="tonal" color="primary" size="small" :disabled="!entry.name || (!!entry.model && !hasModel(entry.model))"
+                @click="emit('generate', { kind: activeKind, name: entry.name })">带入生成</v-btn>
+              <v-btn size="small" class="mt-2" variant="text" :disabled="!entry.name" @click="emit('shortcut',{[activeKind+'s']:[entry.name]})">创建快捷指令</v-btn>
             </div>
           </div>
         </div>
@@ -364,8 +283,8 @@
     </section>
 
     <!-- Template Editor Dialog -->
-    <v-dialog v-model="editor.open" max-width="680" scrollable>
-      <v-card class="ig-dialog-card">
+    <v-dialog :persistent="busy" v-model="editor.open" max-width="680" scrollable>
+      <v-card :inert="busy" :loading="busy" class="ig-dialog-card">
         <div class="ig-dialog-head">
           <div>
             <h3 class="ig-dialog-title">
@@ -401,7 +320,7 @@
               :label="editor.kind === 'preset' ? '预设名称' : '人设名称'"
               required
             >
-              <v-text-field
+              <FormField kind="text-field"
                 v-model="editor.name"
                 :placeholder="
                   editor.kind === 'preset'
@@ -414,16 +333,10 @@
               />
             </ConfigField>
 
-            <ConfigField label="模板指令名" description="开启后默认使用模板名称。自定义名称按回车确认，不带 /。">
-              <v-combobox v-model="editor.commands"
-                multiple chips closable-chips label="指令名称（可多填）"
-                :placeholder="editor.name || '留空沿用模板名称'" variant="outlined" density="comfortable"
-                :error-messages="shortcutError"
-                :hint="'示例：/' + (editor.commands[0] || editor.name || '模板名') + ' 森林夜景'" persistent-hint />
-            </ConfigField>
-            <ConfigField label="绑定生图模型" description="本次指定优先，其次为预设、人设；留空继承。">
-              <v-autocomplete v-model="editor.model" :items="props.models" clearable
-                placeholder="跟随会话或默认模型" variant="outlined" density="comfortable" hide-details />
+            <AutoShortcut v-model="editor.autoShortcut" :name="editor.name.trim()"
+              :enabled="config.auto_shortcuts?.[editor.kind + 's']" />
+            <ConfigField label="绑定生图模型"  :description="'本次指定优先，其次为预设、人设。留空继承。绑定后' + bindingPolicy + '。'">
+              <ModelSelector v-model="editor.model" :config="config" label="模型或指定供应商" placeholder="跟随会话或默认模型" />
             </ConfigField>
             <ConfigField
               :label="editor.kind === 'preset' ? '预设提示词' : '人设描述'"
@@ -433,7 +346,7 @@
                   : '命中该人设时自动拼接进提示词。'
               "
             >
-              <v-textarea
+              <FormField kind="textarea"
                 v-model="editor.prompt"
                 placeholder="输入详细的风格或人物描述"
                 rows="5"
@@ -445,7 +358,7 @@
 
             <div v-if="editor.kind === 'preset'" class="editor-grid">
               <ConfigField label="默认宽高比">
-                <v-select
+                <FormField kind="select"
                   v-model="editor.aspectRatio"
                   :items="aspectRatioItems"
                   item-title="title"
@@ -456,7 +369,7 @@
                 />
               </ConfigField>
               <ConfigField label="默认分辨率">
-                <v-select
+                <FormField kind="select"
                   v-model="editor.resolution"
                   :items="resolutionItems"
                   item-title="title"
@@ -476,7 +389,7 @@
                   <v-icon v-else icon="$image" size="22" />
                 </div>
                 <div class="ref-box__controls">
-                  <v-text-field v-model="editor.images[i]" :label="'参考图 ' + (i+1)" placeholder="https://…"
+                  <FormField kind="text-field" v-model="editor.images[i]" :label="'参考图 ' + (i+1)" placeholder="https://…"
                     density="compact" variant="outlined" hide-details :disabled="uploading" @blur="ensurePreview(src.trim())" />
                   <div class="ref-box__btns">
                     <template v-if="editor.kind === 'persona'">
@@ -507,17 +420,17 @@
             :disabled="!canSaveEditor"
             @click="saveEditor"
           >
-            确定
+            应用到草稿
           </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
     <!-- Batch Delete Confirm Dialog -->
-    <v-dialog v-model="confirmBatchDelete" max-width="440">
-      <v-card class="ig-dialog-card">
+    <v-dialog :persistent="busy" v-model="confirmBatchDelete" max-width="440">
+      <v-card :inert="busy" :loading="busy" class="ig-dialog-card">
         <div class="ig-dialog-head">
-          <h3 class="ig-dialog-title">确认批量删除</h3>
+          <h3 class="ig-dialog-title">确认删除</h3>
           <v-btn
             icon="$close"
             variant="text"
@@ -528,7 +441,7 @@
         <v-card-text class="ig-dialog-body">
           确定删除选中的 <strong>{{ selectedIndices.length }}</strong> 个{{
             activeKind === "preset" ? "预设模板" : "人设模板"
-          }}吗？删除后点击顶部“保存并热生效”正式保存。
+          }}吗？删除后将在点击保存后生效。
         </v-card-text>
         <v-card-actions class="ig-dialog-actions">
           <v-spacer />
@@ -543,6 +456,11 @@
 </template>
 
 <script setup>
+import AutoShortcut from "./AutoShortcut.vue";
+import EmptyState from "../common/EmptyState.vue";
+import ModelSelector from "../common/ModelSelector.vue";
+import { modelLabel } from "../../composables/modelCatalog.mjs";
+import DeleteButton from "../common/DeleteButton.vue";
 import { computed, inject, reactive, ref, watch } from "vue";
 import { apiGet, uploadFile } from "../../api";
 import { t } from "../../i18n";
@@ -566,19 +484,27 @@ const PAGE_SIZE_OPTIONS = [
 ];
 
 const props = defineProps({
+  persist: { type: Function, required: true },
+  busy: Boolean,
+  kind: { type: String, required: true },
+  config: Object,
   models: { type: Array, default: () => [] },
   modelValue: { type: Object, default: () => ({}) },
 });
 
-const emit = defineEmits(["update:modelValue"]);
+defineExpose({ editing: computed(() => editor.open || confirmBatchDelete.value) });
 const notify = inject("notify", () => {});
 
-const activeKind = ref("preset");
+const emit = defineEmits(["generate","shortcut"]);
+const bindingPolicy = "使用逻辑模型可按策略切换供应商，供应商/模型固定供应商";
+const activeKind = ref(props.kind);
+watch(() => props.kind, kind => switchKind(kind));
 const keyword = ref("");
 const imageFilter = ref("all");
 const pageSize = ref(12);
 const currentPage = ref(1);
 const selectedIndices = ref([]);
+watch(() => props.modelValue, () => { selectedIndices.value = []; });
 const confirmBatchDelete = ref(false);
 const batchAspectRatio = ref("__keep__");
 const batchResolution = ref("__keep__");
@@ -598,8 +524,6 @@ const editor = reactive({
   aspectRatio: "",
   resolution: "",
   images: [""],
-  shortcutEnabled: false,
-  commands: [],
 });
 
 const aspectRatioItems = ASPECT_RATIO_OPTIONS;
@@ -613,7 +537,6 @@ const batchResolutionItems = [
   ...RESOLUTION_OPTIONS,
 ];
 
-const promptBodyMatch = computed(() => props.modelValue?.prompt_body_template_match || []);
 const presetList = computed(() => props.modelValue?.preset_templates || []);
 const personaList = computed(() => props.modelValue?.personas || []);
 const currentList = computed(() =>
@@ -635,42 +558,28 @@ function removeImage(i) {
   editor.images.splice(i, 1);
   if (!editor.images.length) editor.images.push("");
 }
-const legacyActive = computed(() => [...presetList.value, ...personaList.value].filter(t => t.shortcut_enabled).length);
-const shortcutsEnabled = computed(() => props.modelValue?.shortcuts_enabled ?? (legacyActive.value > 0));
-const legacyMixed = computed(() => props.modelValue?.shortcuts_enabled == null && legacyActive.value > 0 &&
-  legacyActive.value < presetList.value.length + personaList.value.length);
-const shortcutError = computed(() => {
-  if (!(props.modelValue?.shortcuts_enabled ?? editor.shortcutEnabled)) return "";
-  const names = editor.commands.length ? editor.commands : [editor.name.trim()];
-  if (names.some(s => !/^[\p{L}\p{N}_.-]{1,64}$/u.test(s))) return "请输入 1–64 位文字、数字、点、短横线或下划线，不带前缀";
-  return new Set(names.map(s => s.toLowerCase())).size === names.length ? "" : "指令名称重复";
-});
-function commandsFor(item, name) {
-  return (props.modelValue?.shortcuts_enabled ?? item.shortcut_enabled) ? (item.shortcut_commands?.length ? item.shortcut_commands : [name]).map(v => "/"+v).join(" · ") : "";
-}
-
 const normalizedItems = computed(() =>
   currentList.value.map((item, index) => {
     if (activeKind.value === "preset") {
       return {
         index,
-        name: item.preset_name || "",
-        commands: commandsFor(item,item.preset_name),
-        prompt: item.preset_prompt || "",
-        aspectRatio: item.preset_aspect_ratio || "",
-        resolution: item.preset_resolution || "",
-        image: firstImage(item.preset_image),
+        model: item.model,
+        name: item.name || "",
+        prompt: item.prompt || "",
+        aspectRatio: item.aspect_ratio || "",
+        resolution: item.resolution || "",
+        image: firstImage(item.image),
       };
     }
     return {
       index,
-      name: item.persona_name || "",
-        commands: commandsFor(item,item.persona_name),
-      prompt: item.persona_prompt || "",
+      model: item.model,
+      name: item.name || "",
+      prompt: item.prompt || "",
       aspectRatio: "",
       resolution: "",
-      image: firstImage(item.persona_image),
-      imageCount: imageList(item.persona_image).length,
+      image: firstImage(item.image),
+      imageCount: imageList(item.image).length,
     };
   }),
 );
@@ -689,7 +598,7 @@ const imageFilterTabs = computed(() => [
 ]);
 
 const filteredItems = computed(() => {
-  const q = keyword.value.trim().toLowerCase();
+  const q = (keyword.value || "").trim().toLowerCase();
   return normalizedItems.value.filter((item) => {
     if (imageFilter.value === "with_image" && !item.image) {
       return false;
@@ -700,12 +609,26 @@ const filteredItems = computed(() => {
     if (!q) {
       return true;
     }
-    return [item.name, item.prompt, item.aspectRatio, item.resolution]
+    return [
+      item.name,
+      item.prompt,
+      item.aspectRatio,
+      item.resolution,
+      item.model,
+      item.model ? modelLabel(props.config, item.model) : "",
+    ]
       .join(" ")
       .toLowerCase()
       .includes(q);
   });
 });
+
+const validModelSet = computed(
+  () => new Set((props.models || []).map((m) => String(m || "").toLowerCase())),
+);
+function hasModel(model) {
+  return validModelSet.value.has(String(model || "").toLowerCase());
+}
 
 const totalPages = computed(() =>
   Math.max(1, Math.ceil(filteredItems.value.length / pageSize.value)),
@@ -761,20 +684,6 @@ function switchKind(kind) {
   batchResolution.value = "__keep__";
 }
 
-function toggleBodyMatch(opt) {
-  const current = [...promptBodyMatch.value];
-  const idx = current.indexOf(opt);
-  if (idx >= 0) {
-    current.splice(idx, 1);
-  } else {
-    current.push(opt);
-  }
-  emit("update:modelValue", {
-    ...props.modelValue,
-    prompt_body_template_match: current,
-  });
-}
-
 function toggleSelectIndex(index) {
   const next = new Set(selectedIndices.value);
   if (next.has(index)) {
@@ -803,7 +712,7 @@ function selectAllFiltered() {
   selectedIndices.value = filteredItems.value.map((entry) => entry.index);
 }
 
-function applyBatchPresetSize() {
+async function applyBatchPresetSize() {
   if (activeKind.value !== "preset" || !selectedIndices.value.length) {
     return;
   }
@@ -814,40 +723,40 @@ function applyBatchPresetSize() {
     }
     return {
       ...item,
-      preset_aspect_ratio:
+      aspect_ratio:
         batchAspectRatio.value === "__keep__"
-          ? item.preset_aspect_ratio || ""
+          ? item.aspect_ratio || ""
           : batchAspectRatio.value,
-      preset_resolution:
+      resolution:
         batchResolution.value === "__keep__"
-          ? item.preset_resolution || ""
+          ? item.resolution || ""
           : batchResolution.value,
     };
   });
-  emit("update:modelValue", { ...props.modelValue, preset_templates: next });
-  notify(`已批量更新 ${selectedIndices.value.length} 个预设的尺寸设置`);
+  if (!await props.persist({ ...props.modelValue, preset_templates: next })) return;
+  notify(`已批量更新 ${targets.size} 个预设的尺寸设置`);
   batchAspectRatio.value = "__keep__";
   batchResolution.value = "__keep__";
 }
 
-function executeBatchDelete() {
+async function executeBatchDelete() {
   const toDelete = selectedIndexSet.value;
   if (activeKind.value === "preset") {
     const next = presetList.value.filter((_, idx) => !toDelete.has(idx));
-    emit("update:modelValue", { ...props.modelValue, preset_templates: next });
+    if (!await props.persist({ ...props.modelValue, preset_templates: next })) return;
   } else {
     const next = personaList.value.filter((_, idx) => !toDelete.has(idx));
-    emit("update:modelValue", { ...props.modelValue, personas: next });
+    if (!await props.persist({ ...props.modelValue, personas: next })) return;
   }
   const removedCount = toDelete.size;
   selectedIndices.value = [];
   confirmBatchDelete.value = false;
-  notify(`已删除 ${removedCount} 项，请点击上方“保存并热生效”`);
+  notify(`已删除 ${removedCount} 项`);
 }
 
 const canSaveEditor = computed(
   () =>
-    !uploading.value && !shortcutError.value && editor.name.trim().length > 0 &&
+    !uploading.value && editor.name.trim().length > 0 &&
     (Boolean(editor.model) || editor.prompt.trim().length > 0 ||
       editor.images.some(src => src.trim()) ||
       (editor.kind === "preset" &&
@@ -882,25 +791,23 @@ async function ensurePreview(path) {
 function openEditor(kind, index) {
   editor.kind = kind;
   editor.index = index;
-  const current = (kind === "preset" ? presetList : personaList).value[index];
-  editor.shortcutEnabled = current?.shortcut_enabled === true;
-  editor.commands = [...(current?.shortcut_commands || [])];
+  editor.autoShortcut = JSON.parse(JSON.stringify(currentList.value[index]?.auto_shortcut || {}));
   if (kind === "preset" && index >= 0) {
     const item = presetList.value[index];
     editor.model = item.model || "";
-    editor.name = item.preset_name || "";
-    editor.prompt = item.preset_prompt || "";
-    editor.aspectRatio = item.preset_aspect_ratio || "";
-    editor.resolution = item.preset_resolution || "";
-    editor.images = [firstImage(item.preset_image)];
+    editor.name = item.name || "";
+    editor.prompt = item.prompt || "";
+    editor.aspectRatio = item.aspect_ratio || "";
+    editor.resolution = item.resolution || "";
+    editor.images = [firstImage(item.image)];
   } else if (kind === "persona" && index >= 0) {
     const item = personaList.value[index];
     editor.model = item.model || "";
-    editor.name = item.persona_name || "";
-    editor.prompt = item.persona_prompt || "";
+    editor.name = item.name || "";
+    editor.prompt = item.prompt || "";
     editor.aspectRatio = "";
     editor.resolution = "";
-    editor.images = imageList(item.persona_image);
+    editor.images = imageList(item.image);
   } else {
     editor.model = "";
     editor.name = "";
@@ -944,19 +851,21 @@ async function handleFileUpload(event) {
   }
 }
 
-function saveEditor() {
+async function saveEditor() {
+  if (currentList.value.some((row,i) => i !== editor.index && row.name === editor.name.trim())) {
+    notify("同类模板名称重复，请更换名称", "error");
+    return;
+  }
   const images = imageList(editor.images);
   if (editor.kind === "preset") {
     const entry = {
-      __template_key: "preset",
       model: editor.model || "",
-      shortcut_enabled: editor.shortcutEnabled,
-      shortcut_commands: [...editor.commands],
-      preset_name: editor.name.trim(),
-      preset_prompt: editor.prompt.trim(),
-      preset_aspect_ratio: editor.aspectRatio || "",
-      preset_resolution: editor.resolution || "",
-      preset_image: images.slice(0, 1),
+      name: editor.name.trim(),
+      ...(Object.keys(editor.autoShortcut).length ? { auto_shortcut: editor.autoShortcut } : {}),
+      prompt: editor.prompt.trim(),
+      aspect_ratio: editor.aspectRatio || "",
+      resolution: editor.resolution || "",
+      image: images.slice(0, 1),
     };
     const next = [...presetList.value];
     if (editor.index >= 0) {
@@ -964,16 +873,14 @@ function saveEditor() {
     } else {
       next.push(entry);
     }
-    emit("update:modelValue", { ...props.modelValue, preset_templates: next });
+    if (!await props.persist({ ...props.modelValue, preset_templates: next })) return;
   } else {
     const entry = {
-      __template_key: "persona",
       model: editor.model || "",
-      shortcut_enabled: editor.shortcutEnabled,
-      shortcut_commands: [...editor.commands],
-      persona_name: editor.name.trim(),
-      persona_prompt: editor.prompt.trim(),
-      persona_image: images,
+      name: editor.name.trim(),
+      ...(Object.keys(editor.autoShortcut).length ? { auto_shortcut: editor.autoShortcut } : {}),
+      prompt: editor.prompt.trim(),
+      image: images,
     };
     const next = [...personaList.value];
     if (editor.index >= 0) {
@@ -981,49 +888,28 @@ function saveEditor() {
     } else {
       next.push(entry);
     }
-    emit("update:modelValue", { ...props.modelValue, personas: next });
+    if (!await props.persist({ ...props.modelValue, personas: next })) return;
   }
   editor.open = false;
+  notify("已更新草稿");
 }
 
-function duplicateItem(kind, index) {
-  if (kind === "preset") {
-    const item = presetList.value[index];
-    if (!item) {
-      return;
-    }
-    const copy = JSON.parse(JSON.stringify(item));
-    copy.shortcut_enabled = false;
-    copy.shortcut_commands = [];
-    copy.preset_name = `${copy.preset_name || "预设"}_copy`;
-    const next = [...presetList.value];
-    next.splice(index + 1, 0, copy);
-    emit("update:modelValue", { ...props.modelValue, preset_templates: next });
-  } else {
-    const item = personaList.value[index];
-    if (!item) {
-      return;
-    }
-    const copy = JSON.parse(JSON.stringify(item));
-    copy.shortcut_enabled = false;
-    copy.shortcut_commands = [];
-    copy.persona_name = `${copy.persona_name || "人设"}_copy`;
-    const next = [...personaList.value];
-    next.splice(index + 1, 0, copy);
-    emit("update:modelValue", { ...props.modelValue, personas: next });
-  }
-  selectedIndices.value = [];
+async function duplicateItem(kind, index) {
+  const next = [...currentList.value];
+  const copy = JSON.parse(JSON.stringify(next[index]));
+  const names = new Set(next.map(row => row.name));
+  const base = (copy.name || "模板") + "_copy";
+  delete copy.auto_shortcut;
+  copy.name = base;
+  for (let n = 2; names.has(copy.name); n++) copy.name = base + "_" + n;
+  next.splice(index + 1, 0, copy);
+  const key = kind === "preset" ? "preset_templates" : "personas";
+  if (await props.persist({ ...props.modelValue, [key]: next })) selectedIndices.value = [];
 }
 
-function removeItem(kind, index) {
-  if (kind === "preset") {
-    const next = presetList.value.filter((_, idx) => idx !== index);
-    emit("update:modelValue", { ...props.modelValue, preset_templates: next });
-  } else {
-    const next = personaList.value.filter((_, idx) => idx !== index);
-    emit("update:modelValue", { ...props.modelValue, personas: next });
-  }
-  selectedIndices.value = [];
+function removeItem(index) {
+  selectedIndices.value = [index];
+  confirmBatchDelete.value = true;
 }
 </script>
 
@@ -1035,27 +921,7 @@ function removeItem(kind, index) {
   flex-wrap: wrap;
 }
 
-.toggle-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 38px;
-  padding: 0 15px;
-  border-radius: 12px;
-  border: 1.5px solid var(--stats-border-strong);
-  background: var(--stats-surface);
-  color: var(--stats-muted);
-  font-family: inherit;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-}
 
-.toggle-pill--active {
-  border-color: rgb(var(--v-theme-primary));
-  background: var(--stats-soft);
-  color: rgb(var(--v-theme-primary));
-}
 
 .tpl-tab-row {
   margin-top: 4px;

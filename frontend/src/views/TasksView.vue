@@ -25,7 +25,7 @@
       <div class="tasks-list-slot">
         <section class="stat-card panel-card tasks-list-panel">
           <div class="filter-grid">
-            <v-text-field
+            <FormField kind="text-field"
               v-model="filters.keyword"
               :placeholder="t('tasks.keywordPlaceholder', '任务 ID / 提示词 / 预设 / 人设 / 模型 / UMO')"
               density="compact"
@@ -36,7 +36,7 @@
               class="filter-keyword"
               @update:model-value="debouncedReload"
             />
-            <v-select
+            <FormField kind="select"
               v-model="filters.source"
               :items="sourceOptions"
               density="compact"
@@ -44,7 +44,7 @@
               hide-details
               @update:model-value="reload(true)"
             />
-            <v-select
+            <FormField kind="select"
               v-model="filters.model"
               :items="modelOptions"
               density="compact"
@@ -52,7 +52,7 @@
               hide-details
               @update:model-value="reload(true)"
             />
-            <v-select
+            <FormField kind="select"
               v-model="filters.days"
               :items="dayOptions"
               density="compact"
@@ -60,7 +60,7 @@
               hide-details
               @update:model-value="reload(true)"
             />
-            <v-select
+            <FormField kind="select"
               v-model="filters.limit"
               :items="[10, 30, 50, 100]"
               density="compact"
@@ -71,8 +71,8 @@
           </div>
 
           <div class="task-list stats-scroll">
-            <div v-if="!tasks.length" class="empty-state centered">
-              {{ t("tasks.empty", "暂无任务") }}
+            <div v-if="!tasks.length">
+              <EmptyState :loading="loading" :filtered="!!(filters.keyword || filters.model || filters.days || filters.source || filters.status!=='all')" :text="t('tasks.empty','暂无任务')" />
             </div>
             <div v-else class="task-rows">
               <button
@@ -139,12 +139,6 @@
       </div>
 
       <section class="stat-card panel-card tasks-detail-panel">
-        <div v-for="(job,index) in detail?.remote_jobs" :key="index" class="section-subtitle">
-          远端 #{{index}} · {{job.stage}}
-          <span v-if="job.position!=null"> · 排队位置 {{job.position}}</span>
-          <span v-if="job.progress!=null"> · 进度 {{job.progress}}</span>
-          <span v-if="job.eta!=null"> · 预计剩余 {{job.eta}} 秒</span>
-        </div>
         <div class="card-head compact">
           <div class="section-title">{{ t("detail.title", "任务详情") }}</div>
           <div v-if="detail" class="detail-head-actions">
@@ -168,6 +162,21 @@
             >
               {{ t("detail.cancel", "取消任务") }}
             </v-btn>
+          </div>
+        </div>
+        <div
+          v-if="detail?.remote_jobs && Object.keys(detail.remote_jobs).length"
+          class="mb-3"
+        >
+          <div
+            v-for="(job, index) in detail.remote_jobs"
+            :key="index"
+            class="section-subtitle"
+          >
+            远端 #{{ index }} · {{ job.stage }}
+            <span v-if="job.position != null"> · 排队位置 {{ job.position }}</span>
+            <span v-if="job.progress != null"> · 进度 {{ job.progress }}</span>
+            <span v-if="job.eta != null"> · 预计剩余 {{ job.eta }} 秒</span>
           </div>
         </div>
 
@@ -226,6 +235,10 @@
             <div class="detail-meta">
               <div class="detail-meta__label">{{ t("detail.model", "模型") }}</div>
               <div class="detail-meta__value">{{ detail.model || "--" }}</div>
+            </div>
+            <div v-if="detail.route_id" class="detail-meta">
+              <div class="detail-meta__label">{{ t("detail.route", "自动路由") }}</div>
+              <div class="detail-meta__value mono">@route/{{ detail.route_id }}</div>
             </div>
             <div class="detail-meta">
               <div class="detail-meta__label">{{ t("detail.source", "任务来源") }}</div>
@@ -426,6 +439,7 @@
 </template>
 
 <script setup>
+import EmptyState from "../components/common/EmptyState.vue";
 import {
   computed,
   inject,
@@ -592,7 +606,7 @@ async function reload(resetOffset, pageDelta = 0) {
       days: filters.days,
       limit: filters.limit,
       offset: offset.value,
-      keyword: filters.keyword.trim(),
+      keyword: (filters.keyword || "").trim(),
     });
     tasks.value = result?.tasks || [];
     total.value = result?.total || 0;
@@ -672,7 +686,7 @@ async function pollActive() {
     days: filters.days,
     limit: filters.limit,
     offset: offset.value,
-    keyword: filters.keyword.trim(),
+    keyword: (filters.keyword || "").trim(),
   }).catch(() => null);
   if (result) {
     tasks.value = result.tasks || [];
@@ -729,14 +743,6 @@ function downloadLightbox() {
   }
 }
 
-function handleOpenTask(event) {
-  const taskId = String(event?.detail || "");
-  if (taskId) {
-    preserveSelection = true;
-    selectTask(taskId);
-  }
-}
-
 watch(
   () => props.pendingTaskId,
   (taskId) => {
@@ -754,7 +760,6 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener("image-generation:open-task", handleOpenTask);
   if (props.pendingTaskId) {
     preserveSelection = true;
     selectedId.value = props.pendingTaskId;
@@ -764,7 +769,6 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener("image-generation:open-task", handleOpenTask);
   if (pollTimer) {
     window.clearInterval(pollTimer);
   }

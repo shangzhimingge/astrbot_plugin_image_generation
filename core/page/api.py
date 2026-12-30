@@ -17,12 +17,11 @@ from astrbot.api.web import (
     request,
 )
 
-from ..adapters.generator import create_adapter
 from ..api.submission import submit_image_generation
 from ..generation.image_processor import GENERATED_IMAGE_EXTENSIONS, ensure_image_dir
 from ..shared.logging import safe_log_text
 from ..shared.types import ImageCapability
-from ..tasks.models import GenerationTaskRecord
+from ..tasks.models import GenerationTask
 from .config_api import PageConfigMixin
 from .payload import PagePayloadMixin
 from .stats import PageStatsMixin
@@ -91,12 +90,6 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                 "Submit image generation task from Page",
             ),
             (
-                "/page/model",
-                self.page_switch_model,
-                ["POST"],
-                "Switch the active image generation model from Page",
-            ),
-            (
                 "/page/config",
                 self.page_get_config,
                 ["GET"],
@@ -109,22 +102,34 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                 "Save and hot-apply plugin configuration from Dashboard Page",
             ),
             (
+                "/page/models/catalog",
+                self.page_model_catalog,
+                ["POST"],
+                "Resolve draft channel capabilities without contacting providers",
+            ),
+            (
+                "/page/routing/preview",
+                self.page_preview_route,
+                ["POST"],
+                "Preview draft model routing",
+            ),
+            (
                 "/page/providers/fetch-models",
                 self.page_fetch_provider_models,
                 ["POST"],
                 "Fetch remote model list for an image provider from Dashboard Page",
             ),
             (
-                "/page/session-models",
-                self.page_update_session_models,
+                "/page/sessions/reset-usage",
+                self.page_reset_session_usage,
                 ["POST"],
-                "Manage per-session model bindings from Dashboard Page",
+                "Reset usage and cooldown for selected sessions",
             ),
             (
                 "/page/config/files/upload/<kind>",
                 self.page_upload_config_file,
                 ["POST"],
-                "Upload preset/persona reference image from Dashboard Page",
+                "Upload config asset (reference image or ComfyUI workflow JSON) from Dashboard Page",
             ),
             (
                 "/page/config/files/preview",
@@ -160,40 +165,14 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
             A mapping of `provider/model` to the capability flags the Page uses
             to enable or disable the per-model form controls.
         """
-        capabilities: dict[str, dict[str, bool]] = {}
-        for provider in self.plugin.config_manager.all_provider_configs:
-            try:
-                provider_capabilities = create_adapter(
-                    provider, oauth_store=self.plugin.codex_oauth_store
-                ).get_capabilities()
-            except ValueError:
-                # Unknown adapter types fail on submit; the Page falls back to
-                # the capability flags of the active model in that case.
-                continue
-            flags = {
-                "supports_image_to_image": bool(
-                    provider_capabilities & ImageCapability.IMAGE_TO_IMAGE
-                ),
-                "supports_aspect_ratio": bool(
-                    provider_capabilities & ImageCapability.ASPECT_RATIO
-                ),
-                "supports_resolution": bool(
-                    provider_capabilities & ImageCapability.RESOLUTION
-                ),
+        return {
+            key: {
+                "supports_image_to_image": bool(caps & ImageCapability.IMAGE_TO_IMAGE),
+                "supports_aspect_ratio": bool(caps & ImageCapability.ASPECT_RATIO),
+                "supports_resolution": bool(caps & ImageCapability.RESOLUTION),
             }
-            provider_name = provider.name.strip()
-            for model in provider.available_models:
-                model_key = f"{provider_name}/{model}" if provider_name else model
-                profile = self.plugin.config_manager.catalog.get(model_key)
-                if profile:
-                    capabilities[model_key] = {
-                        "supports_image_to_image": profile["references"] != "none",
-                        "supports_aspect_ratio": profile["supports_ratio"],
-                        "supports_resolution": profile["supports_resolution"],
-                    }
-                else:
-                    capabilities[model_key] = flags
-        return capabilities
+            for key, caps in self.plugin.model_capabilities()
+        }
 
     async def page_state(self):
         """Return plugin state used to initialize the Dashboard Page.
@@ -202,26 +181,33 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
             A JSON response with model, template, capability, and runtime state.
         """
         plugin = self.plugin
-        adapter_config = plugin.config_manager.adapter_config
         capabilities = (
             plugin.generator.adapter.get_capabilities()
             if plugin.generator and plugin.generator.adapter
             else ImageCapability.NONE
         )
-        current_model = (
-            f"{adapter_config.name}/{adapter_config.model}" if adapter_config else ""
-        )
+        current_model = plugin.router.resolve_session_model()[0]
         return json_response(
             {
                 "initialized": bool(plugin.generator and plugin.generator.adapter),
-                "has_api_key": plugin.has_required_api_key(),
+                "has_api_key": plugin.router.has_required_api_key(),
                 "current_model": current_model,
-                "available_models": plugin.config_manager.available_models,
+                "available_models": plugin.config_manager.choices,
                 "model_capabilities": self._model_capabilities(),
-                "default_image_count": plugin.config_manager.default_image_count,
-                "max_image_count": plugin.config_manager.max_image_count,
-                "default_aspect_ratio": plugin.config_manager.default_aspect_ratio,
-                "default_resolution": plugin.config_manager.default_resolution,
+                "routes": plugin.config_manager.route_options,
+                "model_names": {
+                    k: r["display_name"]
+                    for k, r in plugin.config_manager.catalog.items()
+                },
+                "model_channels": {
+                    key: row["logical_id"]
+                    for key, row in plugin.config_manager.catalog.items()
+                    if row["enabled"]
+                },
+                "default_image_count": plugin.config_manager.generation.default_image_count,
+                "max_image_count": plugin.config_manager.generation.max_image_count,
+                "default_aspect_ratio": plugin.config_manager.generation.default_aspect_ratio,
+                "default_resolution": plugin.config_manager.generation.default_resolution,
                 "supports_image_to_image": bool(
                     capabilities & ImageCapability.IMAGE_TO_IMAGE
                 ),
@@ -249,15 +235,15 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                 ],
                 "queue": {
                     "can_accept": plugin.task_manager.can_accept_generation_task(),
-                    "max_running": plugin.config_manager.max_running_generation_tasks,
-                    "max_queued": plugin.config_manager.max_queued_generation_tasks,
+                    "max_running": plugin.config_manager.generation.max_running_generation_tasks,
+                    "max_queued": plugin.config_manager.generation.max_queued_generation_tasks,
                 },
                 "history": {
-                    "enabled": plugin.config_manager.enable_generation_task_history,
-                    "limit": plugin.config_manager.generation_task_history_limit,
-                    "retention_days": plugin.config_manager.generation_task_history_retention_days,
-                    "resume_tasks_on_reload": plugin.config_manager.resume_tasks_on_reload,
-                    "resume_task_max_age_minutes": plugin.config_manager.resume_task_max_age_minutes,
+                    "enabled": plugin.config_manager.generation.enable_generation_task_history,
+                    "limit": plugin.config_manager.generation.generation_task_history_limit,
+                    "retention_days": plugin.config_manager.generation.generation_task_history_retention_days,
+                    "resume_tasks_on_reload": plugin.config_manager.generation.resume_tasks_on_reload,
+                    "resume_task_max_age_minutes": plugin.config_manager.generation.resume_task_max_age_minutes,
                 },
                 "session_model_count": len(plugin.session_model_store.all()),
             }
@@ -302,7 +288,7 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
         scan_limit = min(
             5000,
             max(
-                self.plugin.config_manager.generation_task_history_limit,
+                self.plugin.config_manager.generation.generation_task_history_limit,
                 limit + offset,
                 200,
             ),
@@ -312,7 +298,7 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
             limit=scan_limit,
         )
 
-        filtered: list[GenerationTaskRecord] = []
+        filtered: list[GenerationTask] = []
         model_names: set[str] = set()
         source_names: set[str] = set()
         for record in records:
@@ -616,7 +602,9 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
         if not isinstance(payload, dict):
             return error_response("请求体必须是 JSON 对象", status_code=400)
         prompt = str(payload.get("prompt") or "").strip()
-        image_count = plugin.normalize_image_count(payload.get("image_count"))
+        image_count = plugin.config_manager.normalize_image_count(
+            payload.get("image_count")
+        )
         aspect_ratio = str(payload.get("aspect_ratio") or "").strip() or None
         resolution = str(payload.get("resolution") or "").strip() or None
         model = str(payload.get("model") or "").strip()
@@ -638,7 +626,10 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
         result = await submit_image_generation(
             plugin,
             prompt=prompt,
+            gif_requested=payload.get("gif") is True,
             source="Page",
+            sender_id=webui_username or "admin",
+            caller_type="user",
             unified_msg_origin=page_user_origin,
             image_count=image_count,
             aspect_ratio=aspect_ratio,
@@ -662,38 +653,5 @@ class ImageGenerationPageAPI(PageConfigMixin, PagePayloadMixin, PageStatsMixin):
                 "message": result.message,
                 "task_id": result.task_id,
                 "task": self._page_task_payload(record) if record else None,
-            }
-        )
-
-    async def page_switch_model(self):
-        """Switch the active generation model from the Dashboard Page.
-
-        Persists the chosen model and reloads the runtime helpers so later
-        requests use it, without submitting a generation task.
-
-        Returns:
-            A JSON response with the model now in use, or an error response.
-        """
-        plugin = self.plugin
-        payload = await request.json(default={})
-        if not isinstance(payload, dict):
-            return error_response("请求体必须是 JSON 对象", status_code=400)
-        model = str(payload.get("model") or "").strip()
-        if not model:
-            return error_response("缺少 model 参数", status_code=400)
-
-        adapter_config = plugin.config_manager.adapter_config
-        if model not in plugin.config_manager.available_models:
-            return error_response(f"未知模型: {model}", status_code=400)
-
-        current_model = (
-            f"{adapter_config.name}/{adapter_config.model}" if adapter_config else ""
-        )
-        if model != current_model:
-            await plugin.switch_generation_model(model)
-        return json_response(
-            {
-                "current_model": model,
-                "switched": model != current_model,
             }
         )

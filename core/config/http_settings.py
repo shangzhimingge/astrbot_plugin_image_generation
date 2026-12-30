@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 
-from ..adapters.http_transport import endpoint_url
+from ..adapters.http_transport import ProtocolError, endpoint_url
 
 
 def _object(data, key):
@@ -18,7 +18,7 @@ def _object(data, key):
         except ValueError:
             raise ValueError(f"{key} JSON 格式错误") from None
     if not isinstance(value, dict):
-        raise ValueError(f"{key} 应为 JSON 对象")
+        raise ProtocolError(f"{key} 应为 JSON 对象")
     return value
 
 

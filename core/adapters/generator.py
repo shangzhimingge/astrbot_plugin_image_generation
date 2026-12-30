@@ -8,11 +8,12 @@ from ..generation.image_utils import convert_images_batch
 from ..shared.logging import format_cn_log_fields, log_prefix, safe_log_text
 from ..shared.types import (
     AdapterConfig,
+    AdapterRequest,
     AdapterType,
-    GenerationRequest,
     GenerationResult,
     ImageData,
 )
+from .runtime import AttemptRuntime
 
 
 def create_adapter(config: AdapterConfig, *, oauth_store: Any = None):
@@ -28,7 +29,7 @@ def create_adapter(config: AdapterConfig, *, oauth_store: Any = None):
     Raises:
         ValueError: If the configured adapter type is not supported.
     """
-    from ...adapter import (
+    from .providers import (
         AgnesAIAdapter,
         CodexOAuthAdapter,
         CodexResponsesAdapter,
@@ -75,7 +76,7 @@ class ImageGenerator:
         self.adapter_config = adapter_config
         self.adapter = create_adapter(adapter_config, oauth_store=oauth_store)
 
-    async def generate(self, request: GenerationRequest) -> GenerationResult:
+    async def generate(self, request: AdapterRequest) -> GenerationResult:
         """Generate images for one request."""
         if not self.adapter:
             return GenerationResult(images=None, error="适配器未初始化")
@@ -93,10 +94,10 @@ class ImageGenerator:
 
     def build_generation_request(
         self,
-        request: GenerationRequest,
+        request: AdapterRequest,
         *,
         images: list[ImageData],
-    ) -> GenerationRequest:
+    ) -> AdapterRequest:
         """Build a request with already converted reference images."""
         from dataclasses import replace
 
@@ -104,9 +105,10 @@ class ImageGenerator:
 
     async def generate_preconverted(
         self,
-        request: GenerationRequest,
+        request: AdapterRequest,
         *,
         images: list[ImageData],
+        runtime: AttemptRuntime | None = None,
     ) -> GenerationResult:
         """Generate an image request with preconverted reference images."""
         if not self.adapter:
@@ -126,13 +128,10 @@ class ImageGenerator:
         )
 
         try:
-            return await self.adapter.generate(patched_request)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                f"{log_prefix('Generator', request.task_id)} 生成失败: {safe_log_text(exc, 200)}",
-                exc_info=True,
-            )
-            return GenerationResult(images=None, error=str(exc))
+            return await self.adapter.generate(patched_request, runtime=runtime)
+        except Exception as exc:
+            logger.exception(f"{log_prefix('Generator', request.task_id)} 生成失败")
+            return GenerationResult.terminal(str(exc),"submission_unknown")
 
     async def close(self) -> None:
         """Close the active adapter."""
@@ -180,22 +179,24 @@ class ImageGeneratorPool:
         self._generators[key] = generator
         return generator
 
-    def detach_all(self) -> None:
-        """Detach active cached generators after a configuration reload.
+    def invalidate_changed(self, manager):
+        """Retain matching adapters. Existing jobs hold their original generator."""
+        for key, generator in list(self._generators.items()):
+            cfg = manager.resolve_adapter_config(key, fallback_to_default=False)
+            if cfg != generator.adapter_config:
+                self._retired.append(self._generators.pop(key))
 
-        Detached generators stay open for in-flight tasks and are closed on
-        plugin shutdown via ``close_all()``.
-        """
-        if not self._generators:
-            return
-        self._retired.extend(self._generators.values())
-        self._generators.clear()
+    @property
+    def has_retired(self):
+        return bool(self._retired)
 
     async def close_all(self) -> None:
-        """Close every active and retired generator owned by the pool."""
-        generators = [*self._generators.values(), *self._retired]
+        self._retired.extend(self._generators.values())
         self._generators.clear()
-        self._retired.clear()
+        await self.close_retired()
+
+    async def close_retired(self):
+        generators, self._retired = self._retired, []
         for generator in generators:
             try:
                 await generator.close()

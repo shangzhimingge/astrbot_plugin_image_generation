@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from ..adapters.http_transport import bounded_read, endpoint_url
+from ..adapters.http_transport import ProtocolError, bounded_read, endpoint_url
 from ..oauth.codex_oauth import PROVIDER_ID_FIELD, validate_provider_id
 from ..shared.constants import (
     GEMINI_DEFAULT_BASE_URL,
@@ -25,11 +25,12 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": GEMINI_DEFAULT_BASE_URL,
     "openai": OPENAI_DEFAULT_BASE_URL,
     "openai_chat": OPENAI_DEFAULT_BASE_URL,
-    "siliconflow": SILICONFLOW_DEFAULT_BASE_URL,
+    "siliconflow_adapter": SILICONFLOW_DEFAULT_BASE_URL,
     "volcengine_ark": VOLCENGINE_ARK_DEFAULT_BASE_URL,
     "gitee_ai": GITEE_AI_DEFAULT_BASE_URL,
     "modelscope": "https://api-inference.modelscope.cn",
     "agnes_ai": "https://apihub.agnes-ai.com",
+    "grok": "https://api.x.ai",
     "comfyui": "http://127.0.0.1:8188",
 }
 
@@ -72,7 +73,11 @@ def _resolve_base_url(template_key: str, provider: dict[str, Any]) -> str:
     if raw:
         return raw
     if template_key == "agnes_ai":
-        region = str(provider.get("region") or "").strip().lower()
+        region = (
+            str(provider.get("api_region") or provider.get("region") or "")
+            .strip()
+            .lower()
+        )
         if region in {"cn", "china"}:
             return "https://api.agnes-ai.cn"
     return DEFAULT_BASE_URLS.get(template_key, "")
@@ -239,7 +244,7 @@ def map_discovery(data, spec):
 
     rows = read(data, spec.get("list_path", "data"))
     if not isinstance(rows, list):
-        raise ValueError("模型列表路径无效")
+        raise ProtocolError("模型列表路径无效")
     models = {}
     for row in rows[:2000]:
         key = read(row, spec.get("id_path", "id"))
@@ -261,17 +266,18 @@ def map_discovery(data, spec):
         for field, path in spec.get("fields", {}).items():
             value = read(row, path)
             if (
-                field in ("enabled", "text_to_image", "gif", "edit")
-                and type(value) is bool
+                (
+                    field in ("enabled", "text_to_image", "gif", "edit")
+                    and type(value) is bool
+                )
+                or (
+                    field in ("min_refs", "max_refs")
+                    and type(value) is int
+                    and 0 <= value <= 1000
+                )
+                or field == "references"
+                and value in ("none", "optional", "required")
             ):
-                caps[field] = value
-            elif (
-                field in ("min_refs", "max_refs")
-                and type(value) is int
-                and 0 <= value <= 1000
-            ):
-                caps[field] = value
-            elif field == "references" and value in ("none", "optional", "required"):
                 caps[field] = value
             elif (
                 field in ("aspect_ratios", "resolutions")
@@ -304,10 +310,11 @@ async def custom_models(raw, base, key, proxy, timeout):
                 "headers", {"Authorization": "Bearer {api_key}"} if key else {}
             ).items()
         }
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=timeout)
-        ) as session:
-            async with session.request(
+        async with (
+            aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as session,
+            session.request(
                 method,
                 url,
                 headers=headers,
@@ -315,15 +322,25 @@ async def custom_models(raw, base, key, proxy, timeout):
                 json=spec.get("body"),
                 proxy=proxy,
                 allow_redirects=False,
-            ) as resp:
-                if resp.status != 200:
-                    raise ValueError
-                data = json.loads(await bounded_read(resp, 2 * 1024 * 1024))
+            ) as resp,
+        ):
+            if resp.status != 200:
+                raise ValueError
+            data = json.loads(await bounded_read(resp, 2 * 1024 * 1024))
         models = map_discovery(data, spec)
         if key and key in json.dumps(models, ensure_ascii=False):
             raise ValueError
         return {"models": models, "total": len(models), "source_url": str(url.origin())}
-    except Exception:
+    except (
+        aiohttp.ClientError,
+        OSError,
+        ValueError,
+        TypeError,
+        LookupError,
+        RuntimeError,
+        AttributeError,
+        OverflowError,
+    ):
         raise ValueError(
             "模型发现失败，请检查地址、字段映射和鉴权；保留已有缓存"
         ) from None

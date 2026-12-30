@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 from ...service_protocol import (
     DEFAULT_SOURCE,
-    DEFAULT_WAIT_POLL_INTERVAL_SECONDS,
     ImageGenerationModelList,
     ImageGenerationOperationResult,
     ImageGenerationResult,
@@ -18,7 +17,7 @@ from ...service_protocol import (
     ReferenceImageSource,
 )
 from ..shared.logging import safe_log_text
-from ..tasks.models import GenerationTaskRecord
+from ..tasks.models import GenerationTask
 from .models import PublicAPIResultCode
 from .submission import submit_image_generation
 
@@ -36,6 +35,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         self,
         *,
         prompt: str = "",
+        gif_requested: bool = False,
         unified_msg_origin: str | None = None,
         source: str = DEFAULT_SOURCE,
         image_count: int | None = None,
@@ -55,6 +55,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         result = await submit_image_generation(
             self._plugin,
             prompt=prompt,
+            gif_requested=gif_requested,
             unified_msg_origin=unified_msg_origin,
             source=source,
             image_count=image_count,
@@ -125,10 +126,8 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         *,
         unified_msg_origin: str | None = None,
         timeout_seconds: float | None = None,
-        poll_interval_seconds: float = DEFAULT_WAIT_POLL_INTERVAL_SECONDS,
     ) -> ImageGenerationResult:
         """Wait until a task finishes and return generated image paths."""
-        _ = poll_interval_seconds  # The task manager uses terminal events.
         normalized_task_id = task_id.strip()
         task_manager = self._plugin.task_manager
         record = task_manager.get_generation_task(normalized_task_id)
@@ -163,13 +162,14 @@ class ImageGenerationServiceImpl(ImageGenerationService):
                 error="等待任务完成超时",
             )
 
-        if record.status.value == "succeeded" and record.result_paths:
+        snapshot = record.snapshot()
+        if snapshot.artifacts:
             return ImageGenerationResult(
                 ok=True,
                 code=PublicAPIResultCode.SUCCEEDED.value,
                 message=record.message or "任务已完成",
                 task_id=normalized_task_id,
-                paths=list(record.result_paths),
+                paths=list(snapshot.paths),
             )
         if record.status.value == "succeeded":
             return ImageGenerationResult(
@@ -185,7 +185,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
             code=PublicAPIResultCode.from_task_status(record.status.value).value,
             message=record.error or record.message or record.status_label,
             task_id=normalized_task_id,
-            paths=list(record.result_paths),
+            paths=list(snapshot.paths),
             error=record.error,
         )
 
@@ -193,6 +193,7 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         self,
         *,
         prompt: str = "",
+        gif_requested: bool = False,
         unified_msg_origin: str | None = None,
         source: str = DEFAULT_SOURCE,
         image_count: int | None = None,
@@ -208,11 +209,11 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         caller_type: str = "auto",
         model: str | None = None,
         timeout_seconds: float | None = None,
-        poll_interval_seconds: float = DEFAULT_WAIT_POLL_INTERVAL_SECONDS,
     ) -> ImageGenerationResult:
         """Submit an image generation task and wait for local image file paths."""
         submit_result = await self.submit_generation_task(
             prompt=prompt,
+            gif_requested=gif_requested,
             unified_msg_origin=unified_msg_origin,
             source=source,
             image_count=image_count,
@@ -241,28 +242,33 @@ class ImageGenerationServiceImpl(ImageGenerationService):
         return await self.wait_generation_result(
             task_id,
             timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
         )
 
     async def list_models(
         self, unified_msg_origin: str | None = None
     ) -> ImageGenerationModelList:
         """Read the configured options and the session and global model keys."""
-        available, current, global_default = self._plugin.get_generation_models(
+        available, current, global_default = self._plugin.router.get_generation_models(
             unified_msg_origin
         )
         return ImageGenerationModelList(
             available_models=available,
-            model_details=deepcopy(self._plugin.config_manager.catalog),
+            model_details=deepcopy(
+                {
+                    **self._plugin.config_manager.catalog,
+                    **self._plugin.config_manager.route_options,
+                }
+            ),
             current_model=current,
             global_default_model=global_default,
         )
 
     def _snapshot(
         self,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
     ) -> ImageGenerationTaskSnapshot:
-        request_stats = record.request_stats
+        snapshot = record.snapshot()
+        request_stats = dict(snapshot.stats)
         return ImageGenerationTaskSnapshot(
             task_id=record.task_id,
             status=record.status.value,
@@ -272,11 +278,11 @@ class ImageGenerationServiceImpl(ImageGenerationService):
             remote_jobs=record.remote_status(),
             source=record.source,
             requested_count=record.requested_count,
-            result_count=record.result_count,
+            result_count=snapshot.result_count,
             reference_image_count=record.reference_image_count,
             aspect_ratio=record.aspect_ratio,
             resolution=record.resolution,
-            result_paths=list(record.result_paths),
+            result_paths=list(snapshot.paths),
             error=record.error,
             message=record.message,
             created_at=record.created_at.isoformat(),

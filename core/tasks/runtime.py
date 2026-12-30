@@ -18,8 +18,8 @@ from ..shared.logging import (
 from .models import (
     TERMINAL_GENERATION_STATUSES,
     GenerationQueueItem,
+    GenerationTask,
     GenerationTaskItemStatus,
-    GenerationTaskRecord,
     GenerationTaskStatus,
 )
 
@@ -278,7 +278,7 @@ class GenerationQueueRunnerMixin:
             self._run_generation_task(queue_item.task_id, coro),
             name=f"image_generation:{queue_item.task_id}",
         )
-        record.task = task
+        record.runtime.task = task
         self._running_generation_tasks.add(task)
         task.add_done_callback(self._running_generation_tasks.discard)
         task.add_done_callback(
@@ -299,8 +299,8 @@ class GenerationQueueRunnerMixin:
                 "生图任务已取消，worker 继续处理后续任务"
             )
         finally:
-            if record.task is task:
-                record.task = None
+            if record.runtime.task is task:
+                record.runtime.task = None
 
     async def _run_generation_task(
         self, task_id: str, coro: Coroutine[Any, Any, Any]
@@ -336,10 +336,10 @@ class GenerationQueueRunnerMixin:
     def _on_generation_task_done(self, task_id: str, _task: asyncio.Task) -> None:
         """Detach asyncio task references when a generation task finishes."""
         if record := self._generation_tasks.get(task_id):
-            record.task = None
+            record.runtime.task = None
 
 
-GenerationTaskCallback = Callable[[GenerationTaskRecord], Any]
+GenerationTaskCallback = Callable[[GenerationTask], Any]
 
 
 class GenerationTaskNotifierMixin:
@@ -392,7 +392,7 @@ class GenerationTaskNotifierMixin:
         task_id: str,
         *,
         timeout_seconds: float | None = None,
-    ) -> GenerationTaskRecord | None:
+    ) -> GenerationTask | None:
         """Wait for a generation task to reach terminal state.
 
         Args:
@@ -426,7 +426,7 @@ class GenerationTaskNotifierMixin:
     def _dispatch_generation_callback(
         self,
         callback: GenerationTaskCallback,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         label: str,
     ) -> None:
         """Run a generation callback and isolate callback failures."""
@@ -473,7 +473,7 @@ class GenerationTaskNotifierMixin:
     async def _run_generation_callback_ordered(
         self,
         callback: GenerationTaskCallback,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         label: str,
         *,
         timeout_seconds: float | None = None,
@@ -497,7 +497,7 @@ class GenerationTaskNotifierMixin:
     def _run_generation_callback_inline(
         self,
         callback: GenerationTaskCallback,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         label: str,
     ) -> Any | None:
         """Run one callback synchronously and return its awaitable part if any."""
@@ -593,7 +593,7 @@ class GenerationTaskNotifierMixin:
             return
 
         # Terminal callbacks may update quota settlement flags.
-        self._save_generation_tasks_after_completion()
+        self._save_generation_tasks_after_completion(record)
 
         while done_callbacks := self._generation_done_callbacks.pop(task_id, []):
             for callback in done_callbacks:
@@ -604,8 +604,8 @@ class GenerationTaskNotifierMixin:
         if event := self._generation_done_events.get(task_id):
             event.set()
 
-        self._trim_generation_history()
-        self._save_generation_tasks_after_completion()
+        if self._trim_generation_history():
+            self._save_generation_tasks_after_completion()
 
     def _on_generation_notification_done(
         self,

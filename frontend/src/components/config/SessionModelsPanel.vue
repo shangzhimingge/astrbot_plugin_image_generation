@@ -4,18 +4,9 @@
     <section class="stat-card panel-card">
       <div class="card-head">
         <div>
-          <div class="eyebrow-label">Session Management</div>
           <h2 class="section-title">
             {{ t("config.sessions.title", "会话管理") }}
           </h2>
-          <p class="section-subtitle">
-            {{
-              t(
-                "config.sessions.subtitle",
-                "统一管理各群聊与私聊的模型绑定、黑白名单、审核白名单与今日用量，支持批量操作并即时生效。",
-              )
-            }}
-          </p>
         </div>
 
         <div class="cfg-actions">
@@ -61,7 +52,7 @@
       <div class="summary-strip">
         <div class="summary-tile">
           <div class="summary-tile__label">已知会话</div>
-          <div class="summary-tile__value">{{ knownSessions.length }}</div>
+          <div class="summary-tile__value">{{ sessions.length }}</div>
         </div>
         <div class="summary-tile">
           <div class="summary-tile__label">独立模型绑定</div>
@@ -84,38 +75,9 @@
       </div>
 
       <!-- Global Default Model Switch -->
-      <div class="global-default-bar">
-        <div class="global-default-bar__info">
-          <div class="global-default-bar__label">
-            {{ t("config.sessions.globalDefault", "全局默认模型") }}
-          </div>
-          <div class="global-default-bar__hint">
-            {{
-              t(
-                "config.sessions.globalDefaultHint",
-                "未单独指定模型的会话都会使用此模型；在此切换后即时生效。",
-              )
-            }}
-          </div>
-        </div>
-        <v-select
-          :model-value="currentModel"
-          :items="availableModels"
-          :disabled="!availableModels.length || switchingGlobal"
-          :loading="switchingGlobal"
-          :placeholder="t('config.sessions.noModels', '请先在供应商页配置模型')"
-          density="comfortable"
-          variant="outlined"
-          hide-details
-          prepend-inner-icon="$image"
-          class="global-default-bar__select"
-          @update:model-value="switchGlobalModel"
-        />
-      </div>
-
       <!-- Search + Multi-Filter Toolbar -->
       <div class="session-toolbar">
-        <v-text-field
+        <FormField kind="text-field"
           v-model="keyword"
           :placeholder="
             t(
@@ -177,9 +139,9 @@
       <div v-if="selectedUmos.length" class="batch-bar">
         <div class="batch-bar__group">
           <span class="batch-bar__label">模型：</span>
-          <v-select
+          <ModelSelector :clearable="false" label="会话模型"
             v-model="batchModel"
-            :items="batchModelOptions"
+            :options="batchModelOptions"
             item-title="title"
             item-value="value"
             placeholder="选择批量应用的模型"
@@ -278,16 +240,7 @@
       </div>
 
       <!-- Session Rows -->
-      <div v-if="!filteredSessions.length" class="empty-state centered">
-        {{
-          knownSessions.length
-            ? t("config.sessions.noMatch", "没有匹配的会话")
-            : t(
-                "config.sessions.empty",
-                "暂无已知会话记录，可点击右上角“添加会话”手动填写 UMO。",
-              )
-        }}
-      </div>
+      <EmptyState v-if="!filteredSessions.length" :filtered="!!sessions.length" icon="$chat" text="暂无会话" />
 
       <div v-else class="session-list">
         <div
@@ -396,9 +349,9 @@
 
           <div class="session-row__controls">
             <div class="session-row__model-box">
-              <v-select
+              <ModelSelector :clearable="false" label="会话模型"
                 :model-value="session.session_model || ''"
-                :items="sessionSelectItems(session)"
+                :options="sessionSelectItems(session)"
                 item-title="title"
                 item-value="value"
                 :disabled="busyUmo === session.umo"
@@ -521,7 +474,7 @@
               "
               required
             >
-              <v-text-field
+              <FormField kind="text-field"
                 v-model="addDialog.umo"
                 placeholder="例如: aiocqhttp:GroupMessage:123456789"
                 variant="outlined"
@@ -534,9 +487,9 @@
               :label="t('config.sessions.modelLabel', '绑定模型（可选）')"
               description="留空或选“跟随全局默认”则不单独绑定模型。"
             >
-              <v-select
+              <ModelSelector :clearable="false" label="会话模型"
                 v-model="addDialog.model"
-                :items="batchModelOptions"
+                :options="batchModelOptions"
                 item-title="title"
                 item-value="value"
                 variant="outlined"
@@ -547,9 +500,9 @@
 
             <ConfigField
               label="使用限制权限（黑白名单）"
-              description="与左侧「使用限制」页中的黑白名单实时同步。"
+              description="保存配置后与左侧「使用限制」页同步生效。"
             >
-              <v-select
+              <FormField kind="select"
                 v-model="addDialog.access"
                 :items="ACCESS_OPTIONS"
                 item-title="title"
@@ -622,6 +575,8 @@
 </template>
 
 <script setup>
+import EmptyState from "../common/EmptyState.vue";
+import ModelSelector from "../common/ModelSelector.vue";
 import { computed, inject, reactive, ref, watch } from "vue";
 import { apiPost } from "../../api";
 import { t } from "../../i18n";
@@ -634,19 +589,21 @@ const ACCESS_OPTIONS = [
 ];
 
 const props = defineProps({
+  config: { type: Object, required: true },
+  sessionModels: { type: Object, default: () => ({}) },
   knownSessions: { type: Array, default: () => [] },
-  availableModels: { type: Array, default: () => [] },
+  choices: { type: Array, default: () => [] },
   currentModel: { type: String, default: "" },
 });
 
-const emit = defineEmits(["sessions-updated", "global-model-switched"]);
+const emit = defineEmits(["sessions-updated", "update:sessionModels"]);
 const notify = inject("notify", () => {});
 
 const keyword = ref("");
 const filterMode = ref("all");
 const busy = ref(false);
 const busyUmo = ref("");
-const switchingGlobal = ref(false);
+
 const confirmResetAll = ref(false);
 const selectedUmos = ref([]);
 const batchModel = ref("");
@@ -660,30 +617,115 @@ const addDialog = reactive({
 
 const selectedUmoSet = computed(() => new Set(selectedUmos.value));
 
+const choiceMap = computed(
+  () =>
+    new Map(
+      props.choices
+        .filter((o) => !o.header)
+        .map((o) => [String(o.value || "").toLowerCase(), o]),
+    ),
+);
+const validChoiceSet = computed(
+  () =>
+    new Set(
+      props.choices
+        .filter((o) => !o.header && !o.props?.disabled)
+        .map((o) => String(o.value || "").toLowerCase()),
+    ),
+);
+
+function parseUmoParts(umo) {
+  const parts = String(umo || "").split(":");
+  return {
+    platform: parts[0] || "unknown",
+    message_type: parts[1] || "",
+    session_id: parts.slice(2).join(":") || umo,
+  };
+}
+
+const sessions = computed(() => {
+  const blacklist = new Set(props.config.user_limits?.umo_blacklist || []);
+  const whitelist = new Set(props.config.user_limits?.umo_whitelist || []);
+  const safetyWhitelist = new Set(props.config.safety_audit?.umo_whitelist || []);
+  const map = new Map();
+  for (const item of props.knownSessions) {
+    map.set(item.umo, { ...item });
+  }
+  for (const umo of [
+    ...Object.keys(props.sessionModels || {}),
+    ...blacklist,
+    ...whitelist,
+    ...safetyWhitelist,
+  ]) {
+    if (!umo || map.has(umo)) continue;
+    const parts = parseUmoParts(umo);
+    map.set(umo, {
+      umo,
+      display_name: parts.session_id || umo,
+      platform: parts.platform,
+      message_type: parts.message_type,
+      session_id: parts.session_id,
+      session_model: "",
+      effective_model: props.currentModel || "",
+      today_used: 0,
+      today_reserved: 0,
+      daily_limit: 0,
+      daily_limit_enabled: false,
+      total_tasks: 0,
+      total_images: 0,
+    });
+  }
+  const rows = [];
+  for (const item of map.values()) {
+    const bound = String(props.sessionModels?.[item.umo] || "").trim();
+    const is_override = Boolean(bound);
+    const is_override_valid = Boolean(
+      bound && validChoiceSet.value.has(bound.toLowerCase()),
+    );
+    rows.push({
+      ...item,
+      session_model: bound,
+      effective_model: is_override_valid ? bound : props.currentModel || "",
+      is_override,
+      is_override_valid,
+      is_blacklisted: blacklist.has(item.umo),
+      is_whitelisted: whitelist.has(item.umo),
+      is_safety_whitelisted: safetyWhitelist.has(item.umo),
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      Number(!(a.is_override || a.is_blacklisted || a.is_whitelisted)) -
+        Number(!(b.is_override || b.is_blacklisted || b.is_whitelisted)) ||
+      (b.today_used || 0) - (a.today_used || 0),
+  );
+  return rows;
+});
+
 const overrideCount = computed(
-  () => props.knownSessions.filter((item) => item.is_override).length,
+  () => sessions.value.filter((item) => item.is_override).length,
 );
 const blacklistCount = computed(
-  () => props.knownSessions.filter((item) => item.is_blacklisted).length,
+  () => sessions.value.filter((item) => item.is_blacklisted).length,
 );
 const whitelistCount = computed(
-  () => props.knownSessions.filter((item) => item.is_whitelisted).length,
+  () => sessions.value.filter((item) => item.is_whitelisted).length,
 );
 const activeTodayCount = computed(
-  () => props.knownSessions.filter((item) => (item.today_used || 0) > 0).length,
+  () => sessions.value.filter((item) => (item.today_used || 0) > 0).length,
 );
 const totalTodayUsed = computed(() =>
-  props.knownSessions.reduce((sum, item) => sum + (item.today_used || 0), 0),
+  sessions.value.reduce((sum, item) => sum + (item.today_used || 0), 0),
 );
 const invalidCount = computed(
   () =>
-    props.knownSessions.filter(
+    sessions.value.filter(
       (item) => item.is_override && !item.is_override_valid,
     ).length,
 );
 
 const filterTabs = computed(() => [
-  { value: "all", label: `全部 (${props.knownSessions.length})` },
+  { value: "all", label: `全部 (${sessions.value.length})` },
   { value: "override", label: `独立模型 (${overrideCount.value})` },
   { value: "blacklist", label: `黑名单 (${blacklistCount.value})` },
   { value: "whitelist", label: `白名单 (${whitelistCount.value})` },
@@ -692,12 +734,12 @@ const filterTabs = computed(() => [
 
 const batchModelOptions = computed(() => [
   { title: "恢复跟随全局默认", value: "" },
-  ...props.availableModels.map((model) => ({ title: model, value: model })),
+  ...props.choices,
 ]);
 
 const filteredSessions = computed(() => {
-  const q = keyword.value.trim().toLowerCase();
-  return props.knownSessions.filter((item) => {
+  const q = (keyword.value || "").trim().toLowerCase();
+  return sessions.value.filter((item) => {
     if (filterMode.value === "override" && !item.is_override) {
       return false;
     }
@@ -744,13 +786,10 @@ const canSubmitAddDialog = computed(
 );
 
 // Prune selection when session list changes
-watch(
-  () => props.knownSessions,
-  (list) => {
-    const valid = new Set(list.map((item) => item.umo));
-    selectedUmos.value = selectedUmos.value.filter((umo) => valid.has(umo));
-  },
-);
+watch(sessions, (list) => {
+  const valid = new Set(list.map((item) => item.umo));
+  selectedUmos.value = selectedUmos.value.filter((umo) => valid.has(umo));
+});
 
 function isQuotaReached(session) {
   return (
@@ -797,18 +836,19 @@ function formatMessageType(raw) {
 }
 
 function sessionSelectItems(session) {
-  const defaultLabel = props.currentModel
+  const currentLabel =
+    choiceMap.value.get(String(props.currentModel || "").toLowerCase())?.title ||
+    props.currentModel;
+  const defaultLabel = currentLabel
     ? t("config.sessions.followGlobalWithName", "跟随全局默认 ({model})", {
-        model: props.currentModel,
+        model: currentLabel,
       })
     : t("config.sessions.followGlobal", "跟随全局默认");
-  const items = [{ title: defaultLabel, value: "" }];
-  const seen = new Set([""]);
-  for (const model of props.availableModels) {
-    items.push({ title: model, value: model });
-    seen.add(model);
-  }
-  if (session.session_model && !seen.has(session.session_model)) {
+  const items = [{ title: defaultLabel, value: "" }, ...props.choices];
+  if (
+    session.session_model &&
+    !validChoiceSet.value.has(session.session_model.toLowerCase())
+  ) {
     items.push({
       title: `${session.session_model} (${t("config.sessions.invalidShort", "已失效")})`,
       value: session.session_model,
@@ -817,76 +857,47 @@ function sessionSelectItems(session) {
   return items;
 }
 
-async function switchGlobalModel(model) {
-  if (!model || model === props.currentModel) {
-    return;
-  }
-  switchingGlobal.value = true;
-  try {
-    await apiPost("page/model", { model });
-    notify(
-      t("config.sessions.globalSwitched", "全局默认模型已切换: {model}", {
-        model,
-      }),
-    );
-    emit("global-model-switched", model);
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    switchingGlobal.value = false;
+function updateModels(mutator) {
+  const next = { ...(props.sessionModels || {}) };
+  mutator(next);
+  emit("update:sessionModels", next);
+}
+
+function mutateAccess(umos, mode) {
+  const targets = new Set(umos);
+  const limits = props.config.user_limits;
+  const safety = props.config.safety_audit;
+  if (mode === "blacklist") {
+    limits.umo_whitelist = (limits.umo_whitelist || []).filter((u) => !targets.has(u));
+    limits.umo_blacklist = [...new Set([...(limits.umo_blacklist || []), ...targets])];
+  } else if (mode === "whitelist") {
+    limits.umo_blacklist = (limits.umo_blacklist || []).filter((u) => !targets.has(u));
+    limits.umo_whitelist = [...new Set([...(limits.umo_whitelist || []), ...targets])];
+  } else if (mode === "normal") {
+    limits.umo_blacklist = (limits.umo_blacklist || []).filter((u) => !targets.has(u));
+    limits.umo_whitelist = (limits.umo_whitelist || []).filter((u) => !targets.has(u));
+  } else if (mode === "safety_whitelist_add") {
+    safety.umo_whitelist = [...new Set([...(safety.umo_whitelist || []), ...targets])];
+  } else if (mode === "safety_whitelist_remove") {
+    safety.umo_whitelist = (safety.umo_whitelist || []).filter((u) => !targets.has(u));
   }
 }
 
-async function setSessionModel(umo, model) {
-  busyUmo.value = umo;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: model ? "set" : "delete",
-      umo,
-      model: model || "",
-    });
-    emit("sessions-updated", result);
-    notify(
-      model
-        ? t("config.sessions.boundSuccess", "会话模型已切换: {model}", { model })
-        : t("config.sessions.resetSuccess", "会话已恢复跟随全局默认"),
-    );
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busyUmo.value = "";
-  }
+function setSessionModel(umo, model) {
+  updateModels((next) => {
+    if (model) next[umo] = model;
+    else delete next[umo];
+  });
 }
 
-async function setSingleAccess(umo, mode) {
-  busyUmo.value = umo;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: "batch_access",
-      umos: [umo],
-      mode,
-    });
-    emit("sessions-updated", result);
-    const msgMap = {
-      blacklist: "已加入黑名单",
-      whitelist: "已加入白名单",
-      normal: "已恢复普通权限",
-      safety_whitelist_add: "已加入安全审核白名单",
-      safety_whitelist_remove: "已取消安全审核白名单",
-    };
-    notify(msgMap[mode] || "权限已更新");
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busyUmo.value = "";
-  }
+function setSingleAccess(umo, mode) {
+  mutateAccess([umo], mode);
 }
 
 async function resetSingleUsage(umo) {
   busyUmo.value = umo;
   try {
-    const result = await apiPost("page/session-models", {
-      action: "batch_reset_usage",
+    const result = await apiPost("page/sessions/reset-usage", {
       umos: [umo],
     });
     emit("sessions-updated", result);
@@ -898,55 +909,19 @@ async function resetSingleUsage(umo) {
   }
 }
 
-async function applyBatchModel() {
-  if (!selectedUmos.value.length) {
-    return;
-  }
-  busy.value = true;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: "batch_set_model",
-      umos: selectedUmos.value,
-      model: batchModel.value || "",
-    });
-    emit("sessions-updated", result);
-    notify(
-      batchModel.value
-        ? `已为 ${selectedUmos.value.length} 个会话批量切换模型: ${batchModel.value}`
-        : `已将 ${selectedUmos.value.length} 个会话恢复跟随全局默认`,
-    );
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busy.value = false;
-  }
+function applyBatchModel() {
+  if (!selectedUmos.value.length) return;
+  updateModels((next) => {
+    for (const umo of selectedUmos.value) {
+      if (batchModel.value) next[umo] = batchModel.value;
+      else delete next[umo];
+    }
+  });
 }
 
-async function applyBatchAccess(mode) {
-  if (!selectedUmos.value.length) {
-    return;
-  }
-  busy.value = true;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: "batch_access",
-      umos: selectedUmos.value,
-      mode,
-    });
-    emit("sessions-updated", result);
-    const labelMap = {
-      blacklist: "加入黑名单",
-      whitelist: "加入白名单",
-      normal: "恢复普通权限",
-      safety_whitelist_add: "加入安全审核白名单",
-      safety_whitelist_remove: "移出安全审核白名单",
-    };
-    notify(`已对 ${selectedUmos.value.length} 个会话执行：${labelMap[mode]}`);
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busy.value = false;
-  }
+function applyBatchAccess(mode) {
+  if (!selectedUmos.value.length) return;
+  mutateAccess(selectedUmos.value, mode);
 }
 
 async function applyBatchResetUsage() {
@@ -955,8 +930,7 @@ async function applyBatchResetUsage() {
   }
   busy.value = true;
   try {
-    const result = await apiPost("page/session-models", {
-      action: "batch_reset_usage",
+    const result = await apiPost("page/sessions/reset-usage", {
       umos: selectedUmos.value,
     });
     emit("sessions-updated", result);
@@ -970,74 +944,38 @@ async function applyBatchResetUsage() {
 
 function openAddDialog() {
   addDialog.umo = "";
-  addDialog.model = props.availableModels[0] || "";
+  addDialog.model = "";
   addDialog.access = "normal";
   addDialog.open = true;
 }
 
-async function submitAddDialog() {
+function submitAddDialog() {
   const umo = addDialog.umo.trim();
-  if (!umo) {
-    return;
+  if (!umo) return;
+  if (addDialog.model) {
+    updateModels((next) => {
+      next[umo] = addDialog.model;
+    });
   }
-  busy.value = true;
-  try {
-    let latestResult = null;
-    if (addDialog.model) {
-      latestResult = await apiPost("page/session-models", {
-        action: "set",
-        umo,
-        model: addDialog.model,
-      });
-    }
-    if (addDialog.access !== "normal") {
-      latestResult = await apiPost("page/session-models", {
-        action: "batch_access",
-        umos: [umo],
-        mode: addDialog.access,
-      });
-    }
-    if (latestResult) {
-      emit("sessions-updated", latestResult);
-    }
-    addDialog.open = false;
-    notify("会话规则已添加并生效");
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busy.value = false;
+  if (addDialog.access !== "normal") {
+    mutateAccess([umo], addDialog.access);
   }
+  addDialog.open = false;
 }
 
-async function clearInvalid() {
-  busy.value = true;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: "clear_invalid",
-    });
-    emit("sessions-updated", result);
-    notify(t("config.sessions.invalidCleared", "已清理失效的会话模型绑定"));
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busy.value = false;
-  }
+function clearInvalid() {
+  updateModels((next) => {
+    for (const [umo, model] of Object.entries(next)) {
+      if (!validChoiceSet.value.has(String(model || "").toLowerCase())) {
+        delete next[umo];
+      }
+    }
+  });
 }
 
-async function resetAllSessions() {
-  busy.value = true;
-  try {
-    const result = await apiPost("page/session-models", {
-      action: "reset_all",
-    });
-    emit("sessions-updated", result);
-    confirmResetAll.value = false;
-    notify(t("config.sessions.resetAllSuccess", "全部会话已恢复跟随全局默认"));
-  } catch (error) {
-    notify(error?.message || t("error.generic", "操作失败"), "error");
-  } finally {
-    busy.value = false;
-  }
+function resetAllSessions() {
+  emit("update:sessionModels", {});
+  confirmResetAll.value = false;
 }
 </script>
 
@@ -1098,35 +1036,6 @@ async function resetAllSessions() {
 
 .text-success {
   color: rgb(var(--v-theme-success));
-}
-
-.global-default-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  flex-wrap: wrap;
-  padding: 18px 20px;
-  border-radius: 16px;
-  background: var(--stats-soft);
-  margin-bottom: 20px;
-}
-
-.global-default-bar__label {
-  font-size: 15.5px;
-  font-weight: 650;
-}
-
-.global-default-bar__hint {
-  font-size: 13.5px;
-  color: var(--stats-muted);
-  margin-top: 4px;
-}
-
-.global-default-bar__select {
-  min-width: 280px;
-  max-width: 400px;
-  flex: 1 1 280px;
 }
 
 .session-toolbar {

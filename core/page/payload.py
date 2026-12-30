@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..tasks.models import GenerationTaskRecord
+from ..tasks.models import GenerationTask
 
 PAGE_IMAGE_MIME_TYPES = {
     ".jpg": "image/jpeg",
@@ -38,9 +38,7 @@ class PagePayloadMixin:
         if not raw:
             return None
         try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(
-                tzinfo=None
-            )
+            return datetime.fromisoformat(raw).replace(tzinfo=None)
         except ValueError:
             return None
 
@@ -145,7 +143,7 @@ class PagePayloadMixin:
 
     def _result_image_path(
         self,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         image_index: str | int,
     ) -> Path | None:
         """Resolve one generated image index to a safe result path."""
@@ -153,9 +151,10 @@ class PagePayloadMixin:
             index = int(str(image_index).strip())
         except (TypeError, ValueError):
             return None
-        if index < 1 or index > len(record.result_paths):
+        paths = record.snapshot().paths
+        if index < 1 or index > len(paths):
             return None
-        path = Path(record.result_paths[index - 1]).resolve()
+        path = Path(paths[index - 1]).resolve()
         allowed_roots = [
             self.plugin.image_temp_dir.resolve(),
             self.plugin.persisted_image_dir.resolve(),
@@ -182,7 +181,7 @@ class PagePayloadMixin:
 
     def _page_image_payload(
         self,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         index: int,
         path_value: str,
     ) -> dict[str, Any]:
@@ -205,13 +204,14 @@ class PagePayloadMixin:
 
     def _page_task_payload(
         self,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
         *,
         include_detail: bool = False,
     ) -> dict[str, Any]:
         """Build a safe JSON payload for one generation task record."""
-        request_stats = record.request_stats
-        result_count = record.result_count or len(record.result_paths)
+        snapshot = record.snapshot()
+        request_stats = dict(snapshot.stats)
+        result_count = snapshot.result_count
         finished = request_stats.get("finished", 0)
         total = request_stats.get("total", record.requested_count)
         progress_percent = int((finished / total) * 100) if total else 0
@@ -226,6 +226,8 @@ class PagePayloadMixin:
             "source": record.source,
             "unified_msg_origin": str(record.unified_msg_origin or "").strip(),
             "model": record.model or "",
+            "route_id": record.route_id,
+            "route_path": list(record.route_path),
             "remote_jobs": record.remote_status(),
             "message": record.message,
             "error": record.error,
@@ -253,14 +255,21 @@ class PagePayloadMixin:
             "progress_percent": max(0, min(progress_percent, 100)),
             "result_images": [
                 self._page_image_payload(record, index, path)
-                for index, path in enumerate(record.result_paths, 1)
+                for index, path in enumerate(snapshot.paths, 1)
             ],
         }
         if include_detail:
             payload["prompt"] = record.prompt or record.prompt_summary or ""
+            payload["route_scope"] = record.route_scope
+            payload["used_models"] = record.used_models
+            payload["artifacts"] = [
+                {"id": a.artifact_id, "delivery": a.delivery}
+                for a in snapshot.artifacts
+            ]
             payload["items"] = [
                 {
                     "index": item.index,
+                    "attempts": [vars(a).copy() for a in item.attempts],
                     "status": item.status.value,
                     "result_count": item.result_count,
                     "error": item.error,
@@ -275,7 +284,7 @@ class PagePayloadMixin:
 
     def _gallery_items_for_record(
         self,
-        record: GenerationTaskRecord,
+        record: GenerationTask,
     ) -> list[dict[str, Any]]:
         """Build gallery items from one generation task record."""
         generated_at = (
@@ -284,7 +293,7 @@ class PagePayloadMixin:
             or self._page_datetime(record.created_at)
         )
         items: list[dict[str, Any]] = []
-        for index, path_value in enumerate(record.result_paths, 1):
+        for index, path_value in enumerate(record.snapshot().paths, 1):
             image = self._page_image_payload(record, index, path_value)
             items.append(
                 {
@@ -294,6 +303,8 @@ class PagePayloadMixin:
                     "status_label": record.status_label,
                     "source": record.source,
                     "model": record.model or "",
+                    "route_id": record.route_id,
+                    "route_path": list(record.route_path),
                     "prompt_summary": record.prompt_summary,
                     "preset": record.preset or "",
                     "preset_label": record.preset_label,

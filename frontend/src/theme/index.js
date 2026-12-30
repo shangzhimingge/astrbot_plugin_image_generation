@@ -1,6 +1,7 @@
 import { createVuetify } from "vuetify";
 import { aliases as baseAliases, mdi } from "vuetify/iconsets/mdi-svg";
 import {
+  mdiHelpCircleOutline,
   mdiAccountGroupOutline,
   mdiAlertCircleOutline,
   mdiArrowDown,
@@ -8,7 +9,6 @@ import {
   mdiArrowUp,
   mdiCallSplit,
   mdiCheck,
-  mdiCheckAll,
   mdiCheckCircleOutline,
   mdiClose,
   mdiCloudDownloadOutline,
@@ -17,7 +17,6 @@ import {
   mdiContentSaveOutline,
   mdiDeleteOutline,
   mdiDownload,
-  mdiDragVertical,
   mdiEyeOffOutline,
   mdiEyeOutline,
   mdiFormatListBulleted,
@@ -35,8 +34,6 @@ import {
   mdiRestore,
   mdiSend,
   mdiShieldCheckOutline,
-  mdiStar,
-  mdiStarOutline,
   mdiStopCircleOutline,
   mdiSwapHorizontal,
   mdiTuneVariant,
@@ -132,6 +129,7 @@ const PurpleThemeDark = {
 };
 
 const aliases = {
+  help: mdiHelpCircleOutline,
   ...baseAliases,
   refresh: mdiRefresh,
   download: mdiDownload,
@@ -165,16 +163,12 @@ const aliases = {
   chat: mdiMessageTextOutline,
   alert: mdiAlertCircleOutline,
   check: mdiCheck,
-  checkAll: mdiCheckAll,
-  drag: mdiDragVertical,
   arrowUp: mdiArrowUp,
   arrowDown: mdiArrowDown,
   arrowLeft: mdiArrowLeft,
   cloudDownload: mdiCloudDownloadOutline,
   swap: mdiSwapHorizontal,
   fallback: mdiCallSplit,
-  star: mdiStar,
-  starOutline: mdiStarOutline,
 };
 
 export const vuetify = createVuetify({
@@ -189,14 +183,19 @@ export const vuetify = createVuetify({
   },
   defaults: {
     VCard: { rounded: "lg" },
-    VTextField: { rounded: "lg" },
-    VTextarea: { rounded: "lg" },
-    VFileInput: { rounded: "lg" },
-    VSelect: {
+    VSwitch: { color: "primary", inset: true, density: "comfortable", hideDetails: "auto" },
+    VCheckbox: { color: "primary", density: "compact", hideDetails: "auto" },
+    VExpansionPanels: { variant: "accordion", elevation: 0 },
+    VBtn: { rounded: "lg" },
+    VCombobox: { rounded: "lg", variant: "outlined", density: "comfortable" },
+    VTextField: { variant: "outlined", density: "comfortable", rounded: "lg" },
+    VTextarea: { variant: "outlined", density: "comfortable", rounded: "lg" },
+    VFileInput: { variant: "outlined", density: "comfortable", rounded: "lg" },
+    VSelect: { variant: "outlined", density: "comfortable",
       rounded: "lg",
       menuProps: { offset: 6, maxHeight: 320 },
     },
-    VAutocomplete: {
+    VAutocomplete: { variant: "outlined", density: "comfortable",
       rounded: "lg",
       menuProps: { offset: 6, maxHeight: 320 },
     },

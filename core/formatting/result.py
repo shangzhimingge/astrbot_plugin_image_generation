@@ -15,12 +15,12 @@ from ..config.manager import (
     RESULT_INFO_USAGE,
 )
 from ..shared.constants import UNSPECIFIED_OPTION
-from ..shared.logging import log_prefix, safe_log_text
+from ..shared.logging import log_prefix, redact_urls, safe_log_text
 from ..tasks.models import GenerationTaskItemStatus, GenerationTaskStatus
 
 if TYPE_CHECKING:
     from ..config.manager import ConfigManager
-    from ..tasks.models import GenerationTaskRecord
+    from ..tasks.models import GenerationTask
     from ..tasks.usage import UsageManager
 
 
@@ -70,7 +70,7 @@ def format_start_task_message(
     model: str = "",
 ) -> str:
     """Render start-task message from configured template."""
-    template = config_manager.start_task_message_template
+    template = config_manager.generation.start_task_message_template
     if not template.strip():
         return ""
 
@@ -124,7 +124,7 @@ def format_generation_failure_message(error: object) -> str:
         A multi-line user-facing failure message with repeated technical prefixes
         removed where possible.
     """
-    raw_text = safe_log_text(error, 500) or "模型未返回图片"
+    raw_text = safe_log_text(redact_urls(error), 500) or "模型未返回图片"
     raw_items = [
         item.strip() for item in re.split(r"\s*;\s*", raw_text) if item.strip()
     ]
@@ -175,9 +175,10 @@ def format_generation_failure_message(error: object) -> str:
     return "\n".join(lines)
 
 
-def format_task_detail(record: GenerationTaskRecord) -> str:
+def format_task_detail(record: GenerationTask) -> str:
     """Format one task record for command output."""
-    stats = record.request_stats
+    snapshot = record.snapshot()
+    stats = dict(snapshot.stats)
     status_icons = {
         GenerationTaskStatus.QUEUED: "⏳",
         GenerationTaskStatus.RUNNING: "🔄",
@@ -187,12 +188,14 @@ def format_task_detail(record: GenerationTaskRecord) -> str:
         GenerationTaskStatus.CANCELLED: "🚫",
     }
     aspect_ratio = (
-        record.aspect_ratio if record.aspect_ratio != UNSPECIFIED_OPTION else "模型默认"
+        snapshot.aspect_ratio
+        if snapshot.aspect_ratio != UNSPECIFIED_OPTION
+        else "模型默认"
     )
     resolution = (
-        record.resolution if record.resolution != UNSPECIFIED_OPTION else "模型默认"
+        snapshot.resolution if snapshot.resolution != UNSPECIFIED_OPTION else "模型默认"
     )
-    prompt_text = record.prompt_summary or "无"
+    prompt_text = snapshot.prompt_summary or "无"
     if len(prompt_text) > 64:
         prompt_text = f"{prompt_text[:64]}..."
 
@@ -214,15 +217,15 @@ def format_task_detail(record: GenerationTaskRecord) -> str:
         distribution_parts.append(f"⏳ 等待 {stats['pending']}")
 
     lines = [
-        f"🧾 生图任务 {record.task_id}",
-        f"状态：{status_icons.get(record.status, '📌')} {record.status_label} ｜ 来源：{record.source}",
+        f"🧾 生图任务 {snapshot.task_id}",
+        f"状态：{status_icons.get(snapshot.status, '📌')} {snapshot.status_label} ｜ 来源：{snapshot.source}",
         "",
         "📌 请求",
-        f"- 模式：{'图生图' if record.reference_image_count else '文生图'} ｜ 参考图：{record.reference_image_count}张",
+        f"- 模式：{'图生图' if snapshot.reference_image_count else '文生图'} ｜ 参考图：{snapshot.reference_image_count}张",
         f"- 尺寸：宽高比 {aspect_ratio} ｜ 分辨率 {resolution}",
     ]
-    if record.preset:
-        lines.append(f"- 模板：{record.preset_label}「{record.preset}」")
+    if snapshot.preset:
+        lines.append(f"- 模板：{snapshot.preset_label}「{snapshot.preset}」")
     lines.append(f"- 提示词摘要：{prompt_text}")
 
     lines.extend(
@@ -235,33 +238,32 @@ def format_task_detail(record: GenerationTaskRecord) -> str:
         ]
     )
 
-    time_parts = [f"排队 {record.queued_seconds:.2f}s"]
-    if record.started_at:
-        duration = record.duration_seconds
+    time_parts = [f"排队 {snapshot.queued_seconds:.2f}s"]
+    if snapshot.started_at:
+        duration = snapshot.duration_seconds
         if duration is not None:
             time_parts.append(f"执行 {duration:.2f}s")
     lines.append("- 时间：" + " ｜ ".join(time_parts))
 
-    if not record.is_active:
-        delivery_label = "已通知用户" if record.delivered else "尚未通知用户"
-        if record.delivered and record.delivered_paths:
-            delivery_label += f"（{len(record.delivered_paths)}张）"
+    if not snapshot.is_active:
+        notified = snapshot.delivered or snapshot.failure_notification_sent
+        delivery_label = "已通知用户" if notified else "尚未通知用户"
+        if snapshot.delivered and snapshot.delivered_count:
+            delivery_label += f"（{snapshot.delivered_count}张）"
         lines.append(f"- 送达：{delivery_label}")
 
-    if record.message and record.message not in {"任务已提交", "任务运行中"}:
-        lines.append(f"- 当前：{safe_log_text(record.message, 80)}")
-    if record.error:
-        for error_line in format_generation_failure_message(record.error).splitlines()[
-            1:
-        ]:
+    if snapshot.message and snapshot.message not in {"任务已提交", "任务运行中"}:
+        lines.append(f"- 当前：{safe_log_text(snapshot.message, 80)}")
+    if snapshot.error:
+        for error_line in format_generation_failure_message(
+            snapshot.error
+        ).splitlines()[1:]:
             lines.append(
                 error_line if error_line.startswith("- ") else f"- {error_line}"
             )
-    if record.items:
+    if snapshot.items:
         lines.extend(["", "🧩 明细"])
-        for item in sorted(
-            record.items.values(), key=lambda task_item: task_item.index
-        ):
+        for item in sorted(snapshot.items, key=lambda task_item: task_item.index):
             if item.status == GenerationTaskItemStatus.SUCCEEDED:
                 item_line = f"- #{item.index} ✅ 成功，结果 {item.result_count} 张"
             elif item.status == GenerationTaskItemStatus.FAILED:
@@ -278,34 +280,47 @@ def format_task_detail(record: GenerationTaskRecord) -> str:
                 item_line += f"，重试 {item.retry_attempts}/{item.max_retry_attempts}"
             lines.append(item_line)
     lines.append("")
-    if record.is_active:
-        lines.append(f"💡 可取消：/生图取消 {record.task_id}")
+    if snapshot.is_active:
+        lines.append(f"💡 可取消：/生图取消 {snapshot.task_id}")
     else:
         lines.append("💡 已结束任务只保留最近历史记录，之后可能被自动清理")
     return "\n".join(lines)
 
 
-def format_task_list(records: list[GenerationTaskRecord]) -> str:
+def format_task_list(records: list[GenerationTask]) -> str:
     """Format a compact task list for command output."""
     if not records:
         return "📭 当前没有正在进行的生图任务"
 
     lines = ["📋 正在进行的生图任务:"]
     for index, record in enumerate(records, 1):
-        stats = record.request_stats
+        snapshot = record.snapshot()
+        stats = dict(snapshot.stats)
         parts = [
-            f"{record.task_id}",
-            record.status_label,
-            record.source,
+            f"{snapshot.task_id}",
+            snapshot.status_label,
+            snapshot.source,
             f"子请求{stats['finished']}/{stats['total']}",
             f"结果{stats['result_count']}张",
-            f"参考图{record.reference_image_count}张",
+            f"参考图{snapshot.reference_image_count}张",
         ]
         lines.append(f"{index}. " + " | ".join(parts))
-    lines.append(
-        "\n用法: \n/生图任务 <编号或任务ID> 查看详情\n/生图取消 <编号或任务ID> 取消任务"
-    )
+    lines.append("\n操作：/生图任务 <编号/ID> · /生图取消 <编号/ID>")
     return "\n".join(lines)
+
+
+def _model_display_label(config_manager: ConfigManager, key: str) -> str:
+    """Resolve a human-friendly display label for a route or model key."""
+    if not key:
+        return ""
+    if route := config_manager.route_options.get(key):
+        return route.get("display_name") or key
+    if profile := config_manager.catalog.get(key):
+        return profile.get("display_name") or profile.get("logical_id") or key
+    for profile in config_manager.catalog.values():
+        if profile.get("logical_id", "").casefold() == key.casefold():
+            return profile.get("display_name") or profile.get("logical_id") or key
+    return key
 
 
 def format_image_command_help(
@@ -313,26 +328,21 @@ def format_image_command_help(
     *,
     current_model: str = "",
 ) -> str:
-    """Format help text for the image generation command."""
+    """Format concise help text for image generation commands."""
     adapter_config = config_manager.adapter_config
-    resolved_model = str(current_model or "").strip() or (
-        f"{adapter_config.name}/{adapter_config.model}" if adapter_config else "未配置"
+    raw_model = str(current_model or "").strip() or (
+        f"{adapter_config.name}/{adapter_config.model}" if adapter_config else ""
     )
+    resolved_model = _model_display_label(config_manager, raw_model) or "未配置"
     lines = [
-        "🎨 生图帮助",
-        f"当前模型: {resolved_model}",
+        f"🎨 生图帮助（当前：{resolved_model}）",
         "",
-        "指令列表:",
-        "/生图 [预设/人设] [提示词] [数量]",
-        "尺寸示例: /生图 猫，比例 16:9，分辨率 2K 3",
-        "末尾简写: /生图 猫 16:9 2K 3（数量放最后）",
-        "动图示例: /生图 猫摇尾巴 gif 3（需开启 OpenAI 自动识别 GIF）",
-        "尺寸优先级: 本次指定 > 高级预设 > 默认配置",
-        "无效或冲突尺寸会提示修改；粘连词和无法识别的末尾简写留在提示词中。",
-        "/生图模型 [序号|重置|全局 序号] - 查看或按会话切换模型",
-        "/生图任务 [编号或任务ID] - 查看正在进行的任务",
-        "/生图取消 <编号或任务ID> - 取消指定任务",
-        "/预设 [添加/删除] - 查看或管理预设/人设",
+        "/生图 [参数] 提示词",
+        "  参数：模型/别名、预设、人设、比例(16:9)、分辨率(2K)、尺寸(1024x1024)、张数、编辑、GIF",
+        "  示例：/生图 [16:9 2K 2] 两只猫",
+        "/生图模型 [序号 | 重置 | 全局 序号] - 查看或切换模型",
+        "/预设 [添加 名称:内容 | 删除 名称] - 管理预设与人设",
+        "/生图任务 [编号/ID] · /生图取消 <编号/ID> - 任务查询与取消",
     ]
     return "\n".join(lines)
 
@@ -346,7 +356,7 @@ def build_result_info_message(
     duration: float,
     result_count: int,
     task_id: str,
-    quota_record: GenerationTaskRecord | None = None,
+    quota_record: GenerationTask | None = None,
     model: str = "",
 ) -> str:
     """Build the optional metadata appended to generated image messages."""

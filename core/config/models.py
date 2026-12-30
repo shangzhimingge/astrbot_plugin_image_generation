@@ -41,10 +41,8 @@ class UsageSettings:
     """User usage limit settings."""
 
     rate_limit_seconds: int = DEFAULT_RATE_LIMIT_SECONDS
-    enable_daily_limit: bool = False
-    daily_limit_count: int = DEFAULT_DAILY_LIMIT_COUNT
-    enable_group_daily_limit: bool | None = None
-    group_daily_limit_count: int | None = None
+    enable_group_daily_limit: bool = False
+    group_daily_limit_count: int = DEFAULT_DAILY_LIMIT_COUNT
     enable_user_daily_limit: bool = False
     user_daily_limit_count: int = DEFAULT_DAILY_LIMIT_COUNT
     share_user_daily_limit_across_sessions: bool = False
@@ -53,13 +51,6 @@ class UsageSettings:
     admin_bypass_limits: bool = True
     umo_whitelist: list[str] = field(default_factory=list)
     blacklist_block_message: str = "❌ 当前会话已被加入黑名单，无法使用生图功能"
-
-    def __post_init__(self) -> None:
-        # Keep direct users of the old UsageSettings constructor compatible.
-        if self.enable_group_daily_limit is None:
-            self.enable_group_daily_limit = self.enable_daily_limit
-        if self.group_daily_limit_count is None:
-            self.group_daily_limit_count = self.daily_limit_count
 
 
 @dataclass
@@ -107,8 +98,6 @@ class PresetTemplate:
     resolution: str = ""
     image: str = ""
     model: str = ""
-    shortcut_enabled: bool = False
-    shortcut_commands: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -119,8 +108,6 @@ class PersonaTemplate:
     prompt: str
     image: str = ""
     model: str = ""
-    shortcut_enabled: bool = False
-    shortcut_commands: list[str] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
 
     @property
@@ -165,7 +152,11 @@ class ModelRoutingSettings:
     enable_cross_channel_retry: bool = DEFAULT_ENABLE_CROSS_CHANNEL_RETRY
     enable_fallback_models: bool = DEFAULT_ENABLE_FALLBACK_MODELS
     fallback_models: list[str] = field(default_factory=list)
-    model_order: list[str] = field(default_factory=list)
+    max_attempts: int = 0
+    model_failures: list[str] | None = None
+    failures: list[str] = field(
+        default_factory=lambda: ["limit", "network", "server", "other"]
+    )
     model_fallbacks: dict[str, list[str]] = field(default_factory=dict)
 
 
@@ -184,7 +175,6 @@ class PluginConfig:
     )
     presets: dict[str, PresetTemplate] = field(default_factory=dict)
     personas: dict[str, PersonaTemplate] = field(default_factory=dict)
-    prompt_body_template_match: set[str] = field(default_factory=set)
     enabled_llm_tools: set[str] = field(
         default_factory=lambda: set(DEFAULT_ENABLED_LLM_TOOLS)
     )
@@ -195,8 +185,8 @@ __all__ = (
     "ImageAuditSettings",
     "ModelRoutingSettings",
     "PersonaTemplate",
-    "PresetTemplate",
     "PluginConfig",
+    "PresetTemplate",
     "PromptAuditSettings",
     "SafetyAuditSettings",
     "UsageSettings",
